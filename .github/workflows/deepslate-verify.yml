@@ -1,10 +1,11 @@
 name: DirtMC verification
 on:
   push:
-    branches: [dirtmc-catalyst-boundary-candidate]
+    branches: [dirtmc-catalyst-late-publication]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'boundary-regression.patch'
+      - 'late-publication-test.patch'
+      - 'catalyst-late-publication-source.sha256'
       - 'boundary-pending-snapshot-guard.patch'
       - 'catalyst-boundary-guard-source.sha256'
       - 'catalyst-boundary-test-source.sha256'
@@ -13,10 +14,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: dirtmc-catalyst-boundary-candidate
+  group: dirtmc-catalyst-late-publication
   cancel-in-progress: false
 jobs:
-  catalyst-ordering:
+  catalyst-late-publication:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -28,7 +29,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - name: Establish exact R3 baseline and test-only boundary fixture
+      - name: Establish exact snapshot-guard baseline and separate late-publication fixture
         run: |
           set -euo pipefail
           git init probe
@@ -60,6 +61,13 @@ jobs:
           sha256sum -c catalyst-boundary-guard-source.sha256
           git diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/boundary-guard-actual"
           diff -u "$RUNNER_TEMP/boundary-expected" "$RUNNER_TEMP/boundary-guard-actual"
+          sha256sum late-publication-test.patch catalyst-late-publication-source.sha256
+          git apply --check late-publication-test.patch
+          git apply late-publication-test.patch
+          git diff --check
+          sha256sum -c catalyst-late-publication-source.sha256
+          git diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/catalyst-final"
+          diff -u "$RUNNER_TEMP/boundary-expected" "$RUNNER_TEMP/catalyst-final"
       - name: Install the fixed Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Verify that the exact saved-to-live regression now passes
@@ -72,13 +80,20 @@ jobs:
             -- --exact --test-threads=1 | tee "$log"
           grep -E '^test .*saved_catalyst_outside_active_ring_still_requires_ordered_entity_ticks \.\.\. ok$' "$log"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
-      - name: Preserve the original two Catalyst gameplay fixtures
+      - name: Reproduce only the expected late-publication assertion
         working-directory: probe
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/catalyst-runtime-again.txt"
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib vanilla_sculk_catalyst_snapshot -- --test-threads=1 | tee "$log"
-          grep -F 'test result: ok. 2 passed; 0 failed;' "$log"
-          grep -E '^test .*closest_sculk_catalyst_absorbs_mob_experience \.\.\. ok$' "$log"
-          grep -E '^test .*sculk_catalyst_absorbs_mob_death_and_spreads_after_reload \.\.\. ok$' "$log"
-      # Prototype snapshot gate only, not released; later chunk publication stays an open case.
+          log="$RUNNER_TEMP/catalyst-late-order.txt"
+          set +e
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib \
+            world::tests::sculk_catalyst_order_tests::catalyst_chunk_published_after_island_plan_cannot_bloom_in_a_parallel_turn \
+            -- --exact --test-threads=1 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" = 101
+          grep -E '^test .*catalyst_chunk_published_after_island_plan_cannot_bloom_in_a_parallel_turn \.\.\. FAILED$' "$log"
+          grep -F 'newly published catalyst could bloom after planning a parallel entity turn' "$log"
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$log"
+          echo 'CATALYST_LATE_BOUNDARY=expected ordering assertion reproduced'
+      # Test-only reproduction. No new gameplay patch, release, or deployment.
