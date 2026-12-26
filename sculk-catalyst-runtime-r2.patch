@@ -1,0 +1,1279 @@
+diff --git a/crates/pumpkin-core/src/block/entities/mod.rs b/crates/pumpkin-core/src/block/entities/mod.rs
+index 73f21467..d301e735 100644
+--- a/crates/pumpkin-core/src/block/entities/mod.rs
++++ b/crates/pumpkin-core/src/block/entities/mod.rs
+@@ -85,6 +85,12 @@ pub trait BlockEntity: Any + Send + Sync {
+     fn game_event_listener(&self) -> Option<&dyn crate::world::game_event::GameEventListener> {
+         None
+     }
++    fn game_event_delivery(
++        &self,
++        _event: pumpkin_data::game_event::GameEvent,
++    ) -> crate::world::game_event::BlockEventDelivery {
++        crate::world::game_event::BlockEventDelivery::Immediate
++    }
+     fn pre_remove_side_effects(&self, _world: &Arc<World>, _state: BlockStateId) {}
+     fn resource_location(&self) -> &'static str;
+     fn get_position(&self) -> BlockPos;
+diff --git a/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs b/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs
+index 30581368..9f5071f4 100644
+--- a/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs
++++ b/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs
+@@ -1,11 +1,44 @@
+ use super::BlockEntity;
++use crate::{
++    entity::EntityBase,
++    plugin::api::events::block::SculkBloomEvent,
++    world::{
++        World,
++        game_event::{BlockEventDelivery, GameEventContext, GameEventListener},
++    },
++};
++use pumpkin_data::{
++    Block, BlockDirection, BlockState, BlockStateId,
++    block_properties::SculkCatalystLikeProperties,
++    fluid::Fluid,
++    game_event::GameEvent,
++    particle::Particle,
++    sound::{Sound, SoundCategory},
++    world::WorldEvent,
++};
+ use pumpkin_nbt::compound::NbtCompound;
+-use pumpkin_util::math::position::BlockPos;
+-use std::sync::Mutex;
++use pumpkin_util::{
++    math::{position::BlockPos, vector3::Vector3},
++    random::RandomImpl,
++};
++use pumpkin_world::{
++    generation::feature::features::sculk::{SculkLevel, spreader::SculkSpreader},
++    tick::TickPriority,
++    world::BlockFlags,
++};
++use std::sync::{
++    Arc, Mutex, PoisonError,
++    atomic::{AtomicBool, AtomicU64, Ordering},
++};
++
++const LISTENER_RADIUS: i32 = 8;
++const PULSE_TICKS: u8 = 8;
+ 
+ pub struct SculkCatalystBlockEntity {
+-    pub position: BlockPos,
+-    pub decay_delay: Mutex<i32>,
++    position: BlockPos,
++    registration_order: u64,
++    spreader: Mutex<SculkSpreader>,
++    dirty: AtomicBool,
+ }
+ 
+ impl BlockEntity for SculkCatalystBlockEntity {
+@@ -17,41 +50,469 @@ impl BlockEntity for SculkCatalystBlockEntity {
+         self.position
+     }
+ 
+-    fn from_nbt(nbt: &pumpkin_nbt::compound::NbtCompound, position: BlockPos) -> Self
+-    where
+-        Self: Sized,
+-    {
+-        let decay_delay = nbt.get_int("decay_delay").unwrap_or(0);
+-        Self {
+-            position,
+-            decay_delay: Mutex::new(decay_delay),
+-        }
++    fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self {
++        let mut catalyst = Self::new(position);
++        catalyst
++            .spreader
++            .get_mut()
++            .unwrap_or_else(PoisonError::into_inner)
++            .read_cursors(nbt);
++        catalyst
+     }
+ 
+     fn write_nbt(&self, nbt: &mut NbtCompound) {
+-        if let Ok(decay_delay) = self.decay_delay.lock() {
+-            nbt.put_int("decay_delay", *decay_delay);
+-        }
++        self.spreader
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .write_cursors(nbt);
+     }
+ 
+     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
+-        let mut nbt = NbtCompound::new();
+-        nbt.put_int("decay_delay", *self.decay_delay.try_lock().ok()?);
+-        Some(nbt)
++        Some(NbtCompound::new())
++    }
++
++    fn update_packet_nbt(&self) -> Option<NbtCompound> {
++        None
+     }
+ 
+     fn as_any(&self) -> &dyn std::any::Any {
+         self
+     }
++
++    fn is_dirty(&self) -> bool {
++        self.dirty.load(Ordering::Relaxed)
++    }
++
++    fn clear_dirty(&self) {
++        self.dirty.store(false, Ordering::Relaxed);
++    }
++
++    fn game_event_listener(&self) -> Option<&dyn GameEventListener> {
++        Some(self)
++    }
++
++    fn game_event_delivery(&self, event: GameEvent) -> BlockEventDelivery {
++        if event == GameEvent::EntityDie {
++            BlockEventDelivery::ByDistance(self.registration_order)
++        } else {
++            BlockEventDelivery::Ignore
++        }
++    }
++
++    fn is_ticking(&self) -> bool {
++        true
++    }
++
++    fn tick(&self, world: &Arc<World>) {
++        let Some((initial_len, mut snapshot)) = self
++            .spreader
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .live_tick_snapshot()
++        else {
++            return;
++        };
++        // Block writes and sound packets can call plugins. Never run them under either lock.
++        let draw = &mut |bound| {
++            world
++                .random
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .next_bounded_i32(bound)
++        };
++        snapshot.update_cursors(&mut LevelSpread { world }, self.position, draw, true);
++        self.spreader
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .finish_live_tick(initial_len, snapshot);
++        self.dirty.store(true, Ordering::Relaxed);
++    }
+ }
+ 
+ impl SculkCatalystBlockEntity {
+     pub const ID: &'static str = "minecraft:sculk_catalyst";
++
+     #[must_use]
+-    pub const fn new(position: BlockPos) -> Self {
++    pub fn new(position: BlockPos) -> Self {
++        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
+         Self {
+             position,
+-            decay_delay: Mutex::new(0),
++            registration_order: NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed),
++            spreader: Mutex::new(SculkSpreader::new_level_spreader()),
++            dirty: AtomicBool::new(false),
++        }
++    }
++
++    fn installed(&self, world: &World) -> bool {
++        world
++            .get_live_block_entity(&self.position)
++            .is_some_and(|entity| {
++                entity
++                    .as_any()
++                    .downcast_ref::<Self>()
++                    .is_some_and(|current| std::ptr::eq(current, self))
++            })
++    }
++
++    fn bloom(&self, world: &Arc<World>) {
++        let block = &Block::SCULK_CATALYST;
++        let state = world.get_block_state_id(&self.position);
++        if state.to_block() != block {
++            return;
++        }
++        let mut props = SculkCatalystLikeProperties::from_state_id(state);
++        props.bloom = true;
++        if world
++            .set_block_state_if(
++                &self.position,
++                props.to_state_id(block),
++                BlockFlags::NOTIFY_ALL,
++                |current| current == state && self.installed(world),
++            )
++            .is_none()
++        {
++            return;
++        }
++        world.schedule_block_tick(block, self.position, PULSE_TICKS, TickPriority::Normal);
++        let center = self.position.to_centered_f64();
++        let particle_pos = center.add_raw(0.0, 0.65, 0.0);
++        let particle_block = BlockPos::floored_v(particle_pos).to_centered_f64();
++        for player in world.players.load().iter() {
++            if player
++                .get_entity()
++                .pos
++                .load()
++                .squared_distance_to_vec(&particle_block)
++                < 32.0 * 32.0
++            {
++                player.spawn_particle(
++                    particle_pos,
++                    Vector3::new(0.2, 0.0, 0.2),
++                    0.0,
++                    2,
++                    Particle::SculkSoul,
++                );
++            }
++        }
++        let pitch = world
++            .random
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .next_f32()
++            * 0.4
++            + 0.6;
++        world.play_sound_fine(
++            Sound::BlockSculkCatalystBloom,
++            SoundCategory::Blocks,
++            &center,
++            2.0,
++            pitch,
++        );
++    }
++}
++
++impl GameEventListener for SculkCatalystBlockEntity {
++    fn listener_position(&self) -> Vector3<f64> {
++        self.position.to_centered_f64()
++    }
++
++    fn listener_radius(&self) -> i32 {
++        LISTENER_RADIUS
++    }
++
++    fn handle_game_event(
++        &self,
++        world: &World,
++        event: GameEvent,
++        context: &GameEventContext<'_>,
++        source_position: Vector3<f64>,
++    ) -> bool {
++        if event != GameEvent::EntityDie {
++            return false;
++        }
++        let Some(source) = context.source_entity else {
++            return false;
++        };
++        let Some(living) = source.get_living_entity() else {
++            return false;
++        };
++        let handle = source.get_entity().world.load_full();
++        if !std::ptr::eq(world, handle.as_ref())
++            || !self.installed(world)
++            || !living.claim_death_experience()
++        {
++            return false;
++        }
++        let killer = living
++            .get_last_damage_source()
++            .and_then(|(_, id)| world.get_entity_by_id(id));
++        let charge = if source.should_drop_experience() {
++            source.get_experience_reward(killer.as_deref())
++        } else {
++            0
++        };
++        let mut bloom = SculkBloomEvent::new(
++            self.position,
++            handle.clone(),
++            i32::try_from(charge).unwrap_or(i32::MAX),
++        );
++        if let Some(server) = world.server.upgrade() {
++            bloom = server.plugin_manager.fire_blocking(&server, bloom);
++        }
++        if bloom.cancelled || !self.installed(world) {
++            living.release_death_experience_claim();
++            return false;
++        }
++        if bloom.charge > 0 {
++            let origin = BlockPos::floored_v(source_position.add_raw(0.0, 0.5, 0.0));
++            self.spreader
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .add_cursors(origin, bloom.charge);
++            self.dirty.store(true, Ordering::Relaxed);
++        }
++        self.bloom(&handle);
++        true
++    }
++}
++
++struct LevelSpread<'a> {
++    world: &'a Arc<World>,
++}
++
++impl SculkLevel for LevelSpread<'_> {
++    fn sculk_get(&self, pos: BlockPos) -> Option<BlockStateId> {
++        self.world.get_block_state_id_if_loaded(&pos)
++    }
++
++    fn sculk_set(&mut self, pos: BlockPos, state: &'static BlockState) {
++        let _ = self
++            .world
++            .set_block_state_if(&pos, state.id, BlockFlags::NOTIFY_ALL, |_| true);
++    }
++
++    fn sculk_place_vein(&mut self, pos: BlockPos, state: &'static BlockState) {
++        let _ = self
++            .world
++            .set_block_state_if(&pos, state.id, BlockFlags::NOTIFY_LISTENERS, |_| true);
++    }
++
++    fn sculk_is_air(&self, pos: BlockPos) -> bool {
++        self.sculk_get(pos)
++            .is_some_and(|state| state.to_state().is_air())
++    }
++
++    fn sculk_is_water_source(&self, pos: BlockPos) -> bool {
++        self.sculk_get(pos).is_some_and(|state| {
++            let (fluid, state) = Fluid::fluid_state_of(state);
++            fluid.matches_type(&Fluid::WATER) && state.is_source
++        })
++    }
++
++    fn sculk_is_water(&self, pos: BlockPos) -> bool {
++        self.sculk_get(pos)
++            .is_some_and(|state| Fluid::of_block_state(state).matches_type(&Fluid::WATER))
++    }
++
++    fn sculk_is_face_sturdy(&self, pos: BlockPos, face: BlockDirection) -> bool {
++        self.sculk_get(pos)
++            .is_some_and(|state| state.to_state().is_side_solid(face))
++    }
++
++    fn sculk_is_full_cube(&self, pos: BlockPos) -> bool {
++        self.sculk_get(pos)
++            .is_some_and(|state| state.to_state().is_full_cube())
++    }
++
++    fn sculk_charge_changed(&mut self, pos: BlockPos, packed: i32) {
++        self.world
++            .sync_world_event(WorldEvent::ParticlesSculkCharge, pos, packed);
++    }
++}
++#[cfg(test)]
++mod vanilla_sculk_catalyst_snapshot {
++    use super::*;
++    use crate::entity::{Entity, EntityBase, ai::test_support, mob::zombie::zombie::ZombieEntity};
++    use pumpkin_data::{
++        Block, block_properties::SculkCatalystLikeProperties, dimension::Dimension,
++        entity::EntityType, game_event::GameEvent,
++    };
++    use pumpkin_nbt::tag::NbtTag;
++    use pumpkin_util::math::vector2::Vector2;
++    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++    use std::sync::Arc;
++
++    fn load_chunks(world: &Arc<World>) {
++        for x in -1..=1 {
++            for z in -1..=1 {
++                let chunk = Vector2::new(x, z);
++                world
++                    .level
++                    .loaded_chunks
++                    .insert(chunk, ChunkData::empty_sync(x, z));
++                test_support::load_entities(world, chunk);
++            }
++        }
++        *world
++            .active_chunks
++            .write()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(
++            (-1..=1)
++                .flat_map(|x| (-1..=1).map(move |z| Vector2::new(x, z)))
++                .collect(),
++        );
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn closest_sculk_catalyst_absorbs_mob_experience()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        load_chunks(&world);
++        let near = BlockPos::new(5, 64, 5);
++        let farther = BlockPos::new(10, 64, 5);
++        let out_of_range = BlockPos::new(14, 64, 14);
++        for where_ in [near, farther, out_of_range] {
++            world.set_block_state(
++                &where_,
++                Block::SCULK_CATALYST.default_state.id,
++                BlockFlags::NOTIFY_ALL,
++            );
++            assert!(
++                world
++                    .get_block_entity(&where_)
++                    .is_some_and(|be| be.as_any().is::<SculkCatalystBlockEntity>())
++            );
++        }
++        let mob = ZombieEntity::new(Entity::new(
++            world.clone(),
++            BlockPos::new(6, 64, 5).to_centered_f64(),
++            &EntityType::ZOMBIE,
++        ));
++        let expected = mob.get_experience_reward(None);
++        assert!(
++            expected > 0,
++            "selected adult zombie must provide an experience reward"
++        );
++        assert!(world.spawn_entity(mob.clone()));
++        // Inject the live event emitted by living death. The Java test uses a full kill;
++        // this Rust test isolates listener routing from death/drop implementation details.
++        mob.get_entity()
++            .emit_own_game_event(&*mob, GameEvent::EntityDie);
++        let pulse =
++            |pos| SculkCatalystLikeProperties::from_state_id(world.get_block_state_id(&pos)).bloom;
++        assert!(pulse(near), "closest catalyst must bloom immediately");
++        assert!(!pulse(farther), "second catalyst in range must not bloom");
++        assert!(
++            !pulse(out_of_range),
++            "out-of-range catalyst must remain idle"
++        );
++        let charge = |pos| {
++            world
++                .get_block_entity_nbt(&pos)
++                .and_then(|nbt| {
++                    nbt.get_list("cursors").map(|cursors| {
++                        cursors
++                            .iter()
++                            .filter_map(|cursor| {
++                                if let NbtTag::Compound(entry) = cursor {
++                                    entry.get_int("charge")
++                                } else {
++                                    None
++                                }
++                            })
++                            .sum::<i32>()
++                    })
++                })
++                .unwrap_or_default()
++        };
++        assert_eq!(
++            charge(near),
++            expected as i32,
++            "closest catalyst persists exactly the reward"
++        );
++        assert_eq!(
++            charge(farther),
++            0,
++            "second catalyst must not gain duplicate charge"
++        );
++        assert!(world.is_block_tick_scheduled(&near, &Block::SCULK_CATALYST));
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn sculk_catalyst_absorbs_mob_death_and_spreads_after_reload()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::{ageable::AgeableMob, passive::cow::CowEntity};
++        use pumpkin_data::damage::DamageType;
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        load_chunks(&world);
++        let catalyst = BlockPos::new(5, 64, 5);
++        let death = BlockPos::new(8, 64, 5);
++        world.set_block_state(
++            &catalyst,
++            Block::SCULK_CATALYST.default_state.id,
++            BlockFlags::NOTIFY_ALL,
++        );
++        let supports: Vec<_> = (-1..=1)
++            .flat_map(|x| (-1..=1).map(move |z| death.down().offset(Vector3::new(x, 0, z))))
++            .collect();
++        for pos in &supports {
++            world.set_block_state(pos, Block::STONE.default_state.id, BlockFlags::NOTIFY_ALL);
++        }
++        let spawn = death.to_f64().add_raw(0.5, 0.0, 0.5);
++        let calf = CowEntity::new(Entity::new(world.clone(), spawn, &EntityType::COW));
++        calf.set_age(-24_000);
++        assert!(!calf.should_drop_experience());
++        assert!(world.spawn_entity(calf.clone()));
++        calf.get_living_entity()
++            .ok_or("missing calf living data")?
++            .on_death(DamageType::GENERIC_KILL, None, None);
++        assert!(
++            SculkCatalystLikeProperties::from_state_id(world.get_block_state_id(&catalyst)).bloom
++        );
++        assert!(
++            world
++                .get_block_entity_nbt(&catalyst)
++                .and_then(|nbt| nbt.get_list("cursors").map(|list| list.len()))
++                == Some(0)
++        );
++
++        let zombie = ZombieEntity::new(Entity::new(world.clone(), spawn, &EntityType::ZOMBIE));
++        assert!(world.spawn_entity(zombie.clone()));
++        zombie
++            .get_living_entity()
++            .ok_or("missing zombie living data")?
++            .on_death(DamageType::GENERIC_KILL, None, None);
++        let saved = world
++            .get_block_entity_nbt(&catalyst)
++            .ok_or("missing catalyst")?;
++        let cursors = saved.get_list("cursors").ok_or("missing saved charge")?;
++        assert_eq!(cursors.len(), 1);
++        assert_eq!(world.load_block_entity_nbt(catalyst, &saved), Some(false));
++        assert_eq!(
++            world
++                .get_block_entity_nbt(&catalyst)
++                .and_then(|nbt| nbt.get("cursors").cloned()),
++            saved.get("cursors").cloned()
++        );
++        let live = world
++            .get_block_entity(&catalyst)
++            .ok_or("missing restored catalyst")?;
++        for _ in 0..12 {
++            live.tick(&world);
+         }
++        assert!(
++            supports
++                .iter()
++                .any(|pos| world.get_block(pos) == &Block::SCULK),
++            "live cursor must turn at least one adjacent stone support into sculk"
++        );
++        server.shutdown().await;
++        Ok(())
+     }
+ }
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index 5780bd60..3adce576 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -109,6 +109,7 @@ pub struct LivingEntity {
+     pub death_time: AtomicU8,
+     /// Indicates whether the entity is dead. (`on_death` called)
+     pub dead: AtomicBool,
++    experience_consumed: AtomicBool,
+     pub active_effects: std::sync::Mutex<FxHashMap<&'static StatusEffect, Effect>>,
+     // Only effects observed during Bedrock pairing need an identity. Lock after active_effects.
+     pairing_effects: std::sync::Mutex<FxHashMap<u8, Arc<()>>>,
+@@ -456,6 +457,14 @@ impl LivingEntity {
+         !self.is_baby()
+     }
+ 
++    pub(crate) fn claim_death_experience(&self) -> bool {
++        !self.experience_consumed.swap(true, Relaxed)
++    }
++
++    pub(crate) fn release_death_experience_claim(&self) {
++        self.experience_consumed.store(false, Relaxed);
++    }
++
+     pub fn make_sound(&self, sound: Sound, category: SoundCategory, volume: f32, pitch: f32) {
+         if self.entity.is_silent() {
+             return;
+@@ -539,6 +548,7 @@ impl LivingEntity {
+             absorption: AtomicCell::new(0.0),
+             death_time: AtomicU8::new(0),
+             dead: AtomicBool::new(false),
++            experience_consumed: AtomicBool::new(false),
+             item_use_time: AtomicI32::new(0),
+             item_in_use: std::sync::Mutex::new(None),
+             active_hand: std::sync::Mutex::new(None),
+@@ -3318,15 +3328,16 @@ impl LivingEntity {
+             let perished = killer
+                 .and_then(EntityBase::get_mob)
+                 .is_none_or(|mob| mob.killed_entity(&*dyn_self));
+-            let emit_death_game_event = dyn_self
++            let delay_death_status = dyn_self
+                 .get_mob()
+                 .is_some_and(Mob::emits_entity_die_game_event);
+-            if emit_death_game_event {
+-                if perished {
+-                    self.entity
+-                        .emit_own_game_event(&*dyn_self, GameEvent::EntityDie);
+-                }
+-            } else {
++            // All living deaths that pass the killer callback emit ENTITY_DIE before
++            // loot and experience. Preserve the existing per-mob status/pose order.
++            if perished {
++                self.entity
++                    .emit_own_game_event(&*dyn_self, GameEvent::EntityDie);
++            }
++            if !delay_death_status {
+                 world.send_entity_status(&self.entity, EntityStatus::Death, ActorEventID::Death);
+             }
+             let looting_level;
+@@ -3388,6 +3399,7 @@ impl LivingEntity {
+ 
+             // Award experience
+             if perished
++                && !self.experience_consumed.load(Relaxed)
+                 && params.killed_by_player.unwrap_or(false)
+                 && world.level_info.load().game_rules.mob_drops
+                 && dyn_self.should_drop_experience()
+@@ -3397,7 +3409,7 @@ impl LivingEntity {
+                     ExperienceOrbEntity::spawn(&world, self.entity.pos.load(), amount);
+                 }
+             }
+-            if !emit_death_game_event {
++            if !delay_death_status {
+                 self.entity.pose.store(EntityPose::Dying);
+             }
+ 
+@@ -3407,7 +3419,7 @@ impl LivingEntity {
+             if perished && let Some(mob) = dyn_self.get_mob() {
+                 mob.drop_inventory();
+             }
+-            if emit_death_game_event {
++            if delay_death_status {
+                 world.send_entity_status(&self.entity, EntityStatus::Death, ActorEventID::Death);
+                 self.entity.pose.store(EntityPose::Dying);
+             }
+@@ -4385,6 +4397,7 @@ impl LivingEntity {
+                 .store(false, Ordering::Relaxed);
+         }
+ 
++        self.experience_consumed.store(false, Relaxed);
+         self.dead.store(false, Relaxed);
+     }
+ 
+diff --git a/crates/pumpkin-core/src/world/game_event/mod.rs b/crates/pumpkin-core/src/world/game_event/mod.rs
+index 2a679f39..3b617979 100644
+--- a/crates/pumpkin-core/src/world/game_event/mod.rs
++++ b/crates/pumpkin-core/src/world/game_event/mod.rs
+@@ -55,6 +55,15 @@ impl<'a> GameEventContext<'a> {
+     }
+ }
+ 
++/// Block listeners may ask to run after immediate listeners, closest first.
++#[derive(Clone, Copy)]
++pub enum BlockEventDelivery {
++    Immediate,
++    /// The secondary key preserves registration order inside a section.
++    ByDistance(u64),
++    Ignore,
++}
++
+ pub trait GameEventListener {
+     fn listener_position(&self) -> Vector3<f64>;
+ 
+@@ -146,6 +155,7 @@ impl World {
+         let center = BlockPos::floored_v(position);
+         let (section_min, section_max) = notified_sections(center, radius);
+         let area = notified_area(position, radius);
++        let mut ordered = Vec::new();
+         for x in section_min.x..=section_max.x {
+             for z in section_min.z..=section_max.z {
+                 let chunk = Vector2::new(x, z);
+@@ -166,13 +176,24 @@ impl World {
+                     let Some(listener) = entity.game_event_listener() else {
+                         continue;
+                     };
+-                    let block = BlockPos::floored_v(listener.listener_position());
++                    let listener_pos = listener.listener_position();
++                    let block = BlockPos::floored_v(listener_pos);
+                     let section = chunk_section_from_pos(&block);
+                     if section.y >= section_min.y
+                         && section.y <= section_max.y
+                         && block.squared_distance(&center) <= listener.listener_radius().pow(2)
+                     {
+-                        listener.handle_game_event(self, event, context, position);
++                        match entity.game_event_delivery(event) {
++                            BlockEventDelivery::Immediate => {
++                                listener.handle_game_event(self, event, context, position);
++                            }
++                            BlockEventDelivery::ByDistance(order) => ordered.push((
++                                position.squared_distance_to_vec(&listener_pos),
++                                (section.x, section.z, section.y, order),
++                                entity,
++                            )),
++                            BlockEventDelivery::Ignore => {}
++                        }
+                     }
+                 }
+             }
+@@ -205,5 +226,11 @@ impl World {
+                 listener.handle_game_event(self, event, context, position);
+             });
+         }
++        ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
++        for (_, _, entity) in ordered {
++            if let Some(listener) = entity.game_event_listener() {
++                listener.handle_game_event(self, event, context, position);
++            }
++        }
+     }
+ }
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 2248d663..096fe7f3 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -1996,6 +1996,18 @@ impl World {
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                 .should_plan(tickable.len());
+         if plan_islands {
++            // A death can pulse a catalyst up to eight blocks away and synchronously
++            // notify its neighbours. Until that reach is modelled, preserve entity
++            // order in worlds with a live catalyst, not across unrelated dimensions.
++            if self.ticking_block_entities.iter().any(|chunk| {
++                chunk.value().values().any(|entity| {
++                    entity
++                        .as_any()
++                        .is::<crate::block::entities::sculk_catalyst::SculkCatalystBlockEntity>()
++                })
++            }) {
++                return None;
++            }
+             let islands = (|| {
+                 let mut passive_writes = Vec::new();
+                 let observes_block_writes =
+diff --git a/crates/pumpkin-world/src/generation/feature/features/sculk/growth.rs b/crates/pumpkin-world/src/generation/feature/features/sculk/growth.rs
+index 6945d921..13972386 100644
+--- a/crates/pumpkin-world/src/generation/feature/features/sculk/growth.rs
++++ b/crates/pumpkin-world/src/generation/feature/features/sculk/growth.rs
+@@ -7,8 +7,6 @@ use pumpkin_data::block_properties::SculkSensorLikeProperties;
+ use pumpkin_data::block_properties::SculkShriekerLikeProperties;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+-use pumpkin_util::random::RandomGenerator;
+-use pumpkin_util::random::RandomImpl;
+ 
+ use super::SculkLevel;
+ 
+@@ -63,10 +61,10 @@ impl GrowthRules {
+     pub fn random_growth_state(
+         level: &dyn SculkLevel,
+         pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         is_world_gen: bool,
+     ) -> &'static BlockState {
+-        let base_state = if random.next_bounded_i32(11) == 0 {
++        let base_state = if draw(11) == 0 {
+             // Shrieker (1/11 chance).
+             let mut props = SculkShriekerLikeProperties::default(&Block::SCULK_SHRIEKER);
+             props.r#can_summon = is_world_gen;
+diff --git a/crates/pumpkin-world/src/generation/feature/features/sculk/mod.rs b/crates/pumpkin-world/src/generation/feature/features/sculk/mod.rs
+index 68a139cb..4a5fb67b 100644
+--- a/crates/pumpkin-world/src/generation/feature/features/sculk/mod.rs
++++ b/crates/pumpkin-world/src/generation/feature/features/sculk/mod.rs
+@@ -60,6 +60,15 @@ pub trait SculkLevel {
+     /// Sets the block state at `pos`. No-op if the position is unwritable.
+     fn sculk_set(&mut self, pos: BlockPos, state: &'static BlockState);
+ 
++    /// Places a new multiface vein component without a runtime neighbor notification.
++    fn sculk_place_vein(&mut self, pos: BlockPos, state: &'static BlockState) {
++        self.sculk_mark_vein(pos);
++        self.sculk_set(pos, state);
++    }
++
++    /// Send a runtime cursor particle update. Generation has no listeners.
++    fn sculk_charge_changed(&mut self, _pos: BlockPos, _packed: i32) {}
++
+     /// Recheck a spread face once neighboring chunks have finished decoration.
+     fn sculk_mark_vein(&mut self, _pos: BlockPos) {}
+ 
+diff --git a/crates/pumpkin-world/src/generation/feature/features/sculk/spreader.rs b/crates/pumpkin-world/src/generation/feature/features/sculk/spreader.rs
+index 84a07d5f..fcc91e79 100644
+--- a/crates/pumpkin-world/src/generation/feature/features/sculk/spreader.rs
++++ b/crates/pumpkin-world/src/generation/feature/features/sculk/spreader.rs
+@@ -3,10 +3,9 @@
+ use pumpkin_data::BlockDirection;
+ use pumpkin_data::BlockId;
+ use pumpkin_data::BlockStateId;
++use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+-use pumpkin_util::random::RandomGenerator;
+-use pumpkin_util::random::RandomImpl;
+ use std::collections::HashMap;
+ 
+ use super::NON_CORNER_NEIGHBOURS;
+@@ -56,6 +55,7 @@ impl SculkSpreader {
+ }
+ 
+ /// Drives sculk spreading for a single patch.
++#[derive(Clone)]
+ pub struct SculkSpreader {
+     /// Whether this spreader runs during world generation (vs. catalyst-driven).
+     is_world_generation: bool,
+@@ -150,7 +150,7 @@ impl SculkSpreader {
+     /// Adds charge at a position, splitting into multiple cursors if
+     /// charge exceeds [`MAX_CHARGE`].
+     pub fn add_cursors(&mut self, start_pos: BlockPos, mut charge: i32) {
+-        while charge > 0 {
++        while charge > 0 && self.cursors.len() < MAX_CURSORS {
+             let current = std::cmp::min(charge, MAX_CHARGE as i32);
+             self.add_cursor(ChargeCursor::new(start_pos, current as u16));
+             charge -= current;
+@@ -169,19 +169,55 @@ impl SculkSpreader {
+         self.cursors.clear();
+     }
+ 
+-    /// Returns a reference to the active cursors (for testing).
+-    #[cfg(test)]
++    /// Returns the active cursors.
+     #[must_use]
+     pub fn cursors(&self) -> &[ChargeCursor] {
+         &self.cursors
+     }
+ 
++    /// Takes a nonempty tick snapshot while leaving saves and new charges live.
++    #[must_use]
++    pub fn live_tick_snapshot(&self) -> Option<(usize, Self)> {
++        (!self.cursors.is_empty()).then(|| (self.cursors.len(), self.clone()))
++    }
++
++    /// Completes a serial tick, retaining any charges from reentrant world callbacks.
++    pub fn finish_live_tick(&mut self, initial_len: usize, mut updated: Self) {
++        debug_assert!(self.cursors.len() >= initial_len);
++        let keep = MAX_CURSORS.saturating_sub(updated.cursors.len());
++        updated
++            .cursors
++            .extend(self.cursors.drain(initial_len..).take(keep));
++        self.cursors = updated.cursors;
++    }
++
++    /// Restores the vanilla `cursors` list without reading absent fields as zero delay.
++    pub fn read_cursors(&mut self, nbt: &NbtCompound) {
++        self.cursors.clear();
++        if let Some(cursors) = nbt.get_list("cursors") {
++            self.cursors.extend(
++                cursors
++                    .iter()
++                    .take(MAX_CURSORS)
++                    .filter_map(ChargeCursor::from_nbt),
++            );
++        }
++    }
++
++    /// Saves the cursor list using the vanilla block entity schema.
++    pub fn write_cursors(&self, nbt: &mut NbtCompound) {
++        nbt.put_list(
++            "cursors",
++            self.cursors.iter().map(ChargeCursor::to_nbt).collect(),
++        );
++    }
++
+     /// Main update loop over all active cursors.
+     pub fn update_cursors(
+         &mut self,
+         level: &mut dyn SculkLevel,
+         origin_pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         spread_veins: bool,
+     ) {
+         if self.cursors.is_empty() {
+@@ -202,9 +238,10 @@ impl SculkSpreader {
+             }
+ 
+             let mut cursor = cursor;
+-            cursor.update(level, origin_pos, random, config, spread_veins);
++            cursor.update(level, origin_pos, draw, config, spread_veins);
+ 
+             if cursor.charge == 0 {
++                level.sculk_charge_changed(cursor.pos, 0);
+                 continue;
+             }
+ 
+@@ -241,15 +278,29 @@ impl SculkSpreader {
+             }
+         }
+ 
++        if !config.is_world_generation {
++            let mut charge_by_position = HashMap::<_, u32>::with_capacity(merge_index.len());
++            for cursor in &processed {
++                *charge_by_position.entry(cursor.pos).or_default() += u32::from(cursor.charge);
++            }
++            for (pos, charge) in charge_by_position {
++                let representative = &processed[merge_index[&pos]];
++                if let Some(faces) = representative.faces {
++                    let intensity = (f64::from(charge).ln_1p() / f64::from(2.3_f32)) as i32 + 1;
++                    level.sculk_charge_changed(pos, (intensity << 6) | i32::from(faces));
++                }
++            }
++        }
+         self.cursors = processed;
+     }
+ }
+ 
+ /// A single "cursor" — a moving point of sculk charge.
++#[derive(Clone)]
+ pub struct ChargeCursor {
+     pub pos: BlockPos,
+     pub charge: u16,
+-    pub update_delay: u8,
++    pub update_delay: u32,
+     pub decay_delay: u8,
+     /// Optional bitset of faces for this cursor. `None` means same-space
+     /// spreading only, `Some(0)` is the empty set and `Some(bits)` holds
+@@ -269,6 +320,66 @@ impl ChargeCursor {
+         }
+     }
+ 
++    const FACE_NAMES: [&'static str; 6] = ["down", "up", "north", "south", "west", "east"];
++
++    fn from_nbt(entry: &NbtTag) -> Option<Self> {
++        let NbtTag::Compound(entry) = entry else {
++            return None;
++        };
++        let [x, y, z] = *entry.get_int_array("pos")? else {
++            return None;
++        };
++        let numeric = |key, default, max| {
++            let value = entry
++                .get(key)
++                .map_or(Some(default), NbtTag::as_numeric_long)?;
++            (0..=max).contains(&value).then_some(value)
++        };
++        let faces = entry.get_list("facings").and_then(|values| {
++            values.iter().try_fold(0u8, |mask, value| {
++                let face = Self::FACE_NAMES
++                    .iter()
++                    .position(|name| Some(*name) == value.extract_string())?;
++                Some(mask | (1 << face))
++            })
++        });
++        Some(Self {
++            pos: BlockPos::new(x, y, z),
++            charge: numeric("charge", 0, i64::from(MAX_CHARGE))? as u16,
++            update_delay: numeric("update_delay", 0, i64::from(i32::MAX))? as u32,
++            decay_delay: numeric("decay_delay", 1, 1)? as u8,
++            faces,
++        })
++    }
++
++    fn to_nbt(&self) -> NbtTag {
++        let mut entry = NbtCompound::new();
++        entry.put(
++            "pos",
++            NbtTag::IntArray(vec![self.pos.0.x, self.pos.0.y, self.pos.0.z]),
++        );
++        if self.charge != 0 {
++            entry.put_int("charge", i32::from(self.charge));
++        }
++        if self.update_delay != 0 {
++            entry.put_int("update_delay", self.update_delay as i32);
++        }
++        if self.decay_delay != 1 {
++            entry.put_int("decay_delay", i32::from(self.decay_delay));
++        }
++        if self.faces.is_some() {
++            entry.put_list(
++                "facings",
++                self.facing_directions()
++                    .map(|face| {
++                        NbtTag::String(Self::FACE_NAMES[usize::from(face.to_index())].into())
++                    })
++                    .collect(),
++            );
++        }
++        NbtTag::Compound(entry)
++    }
++
+     /// Returns the `BlockDirection` bits set in the face bitset.
+     pub fn facing_directions(&self) -> impl Iterator<Item = BlockDirection> + '_ {
+         let bits = self.faces.unwrap_or(0);
+@@ -282,7 +393,7 @@ impl ChargeCursor {
+         &mut self,
+         level: &mut dyn SculkLevel,
+         origin_pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         config: SpreaderConfig,
+         spread_veins: bool,
+     ) {
+@@ -321,7 +432,7 @@ impl ChargeCursor {
+             current_id,
+             level,
+             origin_pos,
+-            random,
++            draw,
+             &config,
+             spread_veins,
+         );
+@@ -339,7 +450,7 @@ impl ChargeCursor {
+         if let Some(new_pos) = Self::valid_movement_position(
+             level,
+             self.pos,
+-            random,
++            draw,
+             config.is_world_generation.then_some(origin_pos),
+         ) {
+             if current_id == BlockId::SCULK_VEIN {
+@@ -381,7 +492,7 @@ impl ChargeCursor {
+         current_id: BlockId,
+         level: &mut dyn SculkLevel,
+         origin_pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         config: &SpreaderConfig,
+         spread_veins: bool,
+     ) -> u16 {
+@@ -399,11 +510,11 @@ impl ChargeCursor {
+                     }
+                 };
+                 if spread_veins
+-                    && VeinRules::attempt_place_sculk(level, self.pos, random, replaceable)
++                    && VeinRules::attempt_place_sculk(level, self.pos, draw, replaceable)
+                 {
+                     return charge.saturating_sub(1);
+                 }
+-                if random.next_bounded_i32(config.charge_decay_rate) == 0 {
++                if draw(config.charge_decay_rate) == 0 {
+                     // `Mth.floor(charge * 0.5F)` — halves the charge.
+                     charge / 2
+                 } else {
+@@ -411,7 +522,7 @@ impl ChargeCursor {
+                 }
+             }
+             BlockId::SCULK => {
+-                Self::sculk_block_use_charge(self.pos, level, origin_pos, random, config, charge)
++                Self::sculk_block_use_charge(self.pos, level, origin_pos, draw, config, charge)
+             }
+             // Default rule: `decay_delay > 0 ? charge : 0`.
+             _ => {
+@@ -429,7 +540,7 @@ impl ChargeCursor {
+         pos: BlockPos,
+         level: &mut dyn SculkLevel,
+         origin_pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         config: &SpreaderConfig,
+         charge: u16,
+     ) -> u16 {
+@@ -437,7 +548,7 @@ impl ChargeCursor {
+             return 0;
+         }
+         // Roll for decay.
+-        if random.next_bounded_i32(config.charge_decay_rate) != 0 {
++        if draw(config.charge_decay_rate) != 0 {
+             return charge;
+         }
+ 
+@@ -446,12 +557,12 @@ impl ChargeCursor {
+ 
+         if !is_close_to_catalyst && GrowthRules::can_place_growth(level, pos) {
+             let xp_per_growth = config.growth_spawn_cost;
+-            if random.next_bounded_i32(xp_per_growth) < charge as i32 {
++            if draw(xp_per_growth) < charge as i32 {
+                 let growth_pos = pos.up();
+                 let growth_state = GrowthRules::random_growth_state(
+                     level,
+                     growth_pos,
+-                    random,
++                    draw,
+                     config.is_world_generation,
+                 );
+                 level.sculk_set(growth_pos, growth_state);
+@@ -461,7 +572,7 @@ impl ChargeCursor {
+         }
+ 
+         // No growth — apply additional decay or small decrement.
+-        if random.next_bounded_i32(config.additional_decay_rate) != 0 {
++        if draw(config.additional_decay_rate) != 0 {
+             return charge;
+         }
+ 
+@@ -514,7 +625,7 @@ impl ChargeCursor {
+     fn valid_movement_position(
+         level: &dyn SculkLevel,
+         pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         worldgen_origin: Option<BlockPos>,
+     ) -> Option<BlockPos> {
+         let mut result = None;
+@@ -522,7 +633,7 @@ impl ChargeCursor {
+         // Shuffle the 18 non-corner neighbours (Fisher-Yates).
+         let mut order: [u8; 18] = core::array::from_fn(|i| i as u8);
+         for i in (1..18).rev() {
+-            let j = random.next_bounded_i32((i + 1) as i32) as usize;
++            let j = draw((i + 1) as i32) as usize;
+             order.swap(i, j);
+         }
+ 
+@@ -628,7 +739,7 @@ impl ChargeCursor {
+ mod tests {
+     use super::*;
+     use pumpkin_data::Block;
+-    use pumpkin_util::random::legacy_rand::LegacyRand;
++    use pumpkin_util::random::{RandomGenerator, RandomImpl, legacy_rand::LegacyRand};
+ 
+     use crate::generation::feature::features::sculk::test_utils::MockSculkLevel;
+ 
+@@ -677,6 +788,45 @@ mod tests {
+         assert!(s.cursors().len() <= MAX_CURSORS);
+     }
+ 
++    #[test]
++    fn vanilla_cursor_nbt_preserves_default_fields_and_bounds() {
++        // Normalize only the coordinates of a recorded Java 26.4.1 cursor.
++        let mut cursor = NbtCompound::new();
++        cursor.put_int("charge", 5);
++        cursor.put("pos", NbtTag::IntArray(vec![0, 64, -1]));
++        let mut source = NbtCompound::new();
++        source.put_list("cursors", vec![NbtTag::Compound(cursor.clone())]);
++        let mut spreader = SculkSpreader::new_level_spreader();
++        spreader.read_cursors(&source);
++        let [saved] = spreader.cursors() else {
++            panic!("expected one vanilla cursor")
++        };
++        assert_eq!(saved.pos, BlockPos::new(0, 64, -1));
++        assert_eq!(
++            (
++                saved.charge,
++                saved.update_delay,
++                saved.decay_delay,
++                saved.faces
++            ),
++            (5, 0, 1, None)
++        );
++        let mut result = NbtCompound::new();
++        spreader.write_cursors(&mut result);
++        assert_eq!(result, source);
++
++        cursor.put_int("charge", i32::MAX);
++        let mut invalid = NbtCompound::new();
++        invalid.put_list("cursors", vec![NbtTag::Compound(cursor)]);
++        spreader.read_cursors(&invalid);
++        assert!(spreader.cursors().is_empty());
++
++        let bare = source.get_list("cursors").unwrap()[0].clone();
++        invalid.put_list("cursors", vec![bare; MAX_CURSORS + 8]);
++        spreader.read_cursors(&invalid);
++        assert_eq!(spreader.cursors().len(), MAX_CURSORS);
++    }
++
+     #[test]
+     fn no_underflow() {
+         let mut c = ChargeCursor::new(BlockPos::new(0, 60, 0), 0);
+@@ -744,7 +894,12 @@ mod tests {
+         level.set_id(pos.up(), Block::SCULK_SENSOR.default_state.id);
+         let mut random = RandomGenerator::Legacy(LegacyRand::from_seed(1));
+         assert_eq!(
+-            ChargeCursor::valid_movement_position(&level, pos, &mut random, None),
++            ChargeCursor::valid_movement_position(
++                &level,
++                pos,
++                &mut |bound| random.next_bounded_i32(bound),
++                None
++            ),
+             None,
+         );
+     }
+@@ -762,7 +917,12 @@ mod tests {
+         level.set_id(pos.east(), Block::SCULK.default_state.id);
+         let mut random = RandomGenerator::Legacy(LegacyRand::from_seed(3));
+         assert_eq!(
+-            ChargeCursor::valid_movement_position(&level, pos, &mut random, None),
++            ChargeCursor::valid_movement_position(
++                &level,
++                pos,
++                &mut |bound| random.next_bounded_i32(bound),
++                None
++            ),
+             Some(pos.east()),
+         );
+     }
+@@ -776,7 +936,12 @@ mod tests {
+         level.set_id(pos.east(), Block::SCULK.default_state.id);
+         let mut random = RandomGenerator::Legacy(LegacyRand::from_seed(1));
+         assert_eq!(
+-            ChargeCursor::valid_movement_position(&level, pos, &mut random, None),
++            ChargeCursor::valid_movement_position(
++                &level,
++                pos,
++                &mut |bound| random.next_bounded_i32(bound),
++                None
++            ),
+             Some(pos.east()),
+         );
+     }
+@@ -793,7 +958,7 @@ mod tests {
+         cursor.update(
+             &mut level,
+             origin,
+-            &mut random,
++            &mut |bound| random.next_bounded_i32(bound),
+             SculkSpreader::new_world_gen_spreader().config(),
+             false,
+         );
+diff --git a/crates/pumpkin-world/src/generation/feature/features/sculk/vein.rs b/crates/pumpkin-world/src/generation/feature/features/sculk/vein.rs
+index a044679b..98e0ef16 100644
+--- a/crates/pumpkin-world/src/generation/feature/features/sculk/vein.rs
++++ b/crates/pumpkin-world/src/generation/feature/features/sculk/vein.rs
+@@ -8,8 +8,6 @@ use pumpkin_data::BlockStateId;
+ use pumpkin_data::block_properties::GlowLichenLikeProperties;
+ use pumpkin_nbt::tag::NbtTag;
+ use pumpkin_util::math::position::BlockPos;
+-use pumpkin_util::random::RandomGenerator;
+-use pumpkin_util::random::RandomImpl;
+ 
+ use super::SculkLevel;
+ use super::is_sculk_replaceable;
+@@ -143,7 +141,7 @@ impl VeinRules {
+     pub fn attempt_place_sculk(
+         level: &mut dyn SculkLevel,
+         pos: BlockPos,
+-        random: &mut RandomGenerator,
++        draw: &mut impl FnMut(i32) -> i32,
+         replaceable: impl Fn(BlockId) -> bool,
+     ) -> bool {
+         let Some(state) = level.sculk_get(pos) else {
+@@ -153,7 +151,7 @@ impl VeinRules {
+         // Try the support directions in shuffled order.
+         let mut support_order = BlockDirection::all();
+         for i in (1..support_order.len()).rev() {
+-            let j = random.next_bounded_i32((i + 1) as i32) as usize;
++            let j = draw((i + 1) as i32) as usize;
+             support_order.swap(i, j);
+         }
+ 
+@@ -370,8 +368,7 @@ impl VeinRules {
+                     if let Some(placed) =
+                         Self::get_state_for_placement(level, target_pos, target_face, old_state)
+                     {
+-                        level.sculk_mark_vein(target_pos);
+-                        level.sculk_set(target_pos, placed);
++                        level.sculk_place_vein(target_pos, placed);
+                         any = true;
+                         break;
+                     }
+diff --git a/crates/pumpkin-world/src/generation/feature/features/sculk_patch.rs b/crates/pumpkin-world/src/generation/feature/features/sculk_patch.rs
+index 99ebe7a9..15b56626 100644
+--- a/crates/pumpkin-world/src/generation/feature/features/sculk_patch.rs
++++ b/crates/pumpkin-world/src/generation/feature/features/sculk_patch.rs
+@@ -1,5 +1,5 @@
+ use pumpkin_util::math::position::BlockPos;
+-use pumpkin_util::random::RandomGenerator;
++use pumpkin_util::random::{RandomGenerator, RandomImpl};
+ 
+ use crate::generation::feature::features::sculk;
+ use crate::generation::feature::features::sculk::spreader::SculkSpreader;
+@@ -33,7 +33,12 @@ impl SculkPatchFeature {
+             }
+ 
+             for _ in 0..self.spread_attempts {
+-                spreader.update_cursors(chunk, pos, random, round < self.spread_rounds);
++                spreader.update_cursors(
++                    chunk,
++                    pos,
++                    &mut |bound| random.next_bounded_i32(bound),
++                    round < self.spread_rounds,
++                );
+             }
+ 
+             spreader.clear();
