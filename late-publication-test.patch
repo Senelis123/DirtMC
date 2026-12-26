@@ -1,0 +1,96 @@
+--- a/crates/pumpkin-core/src/world/tests/sculk_catalyst_order_tests.rs
++++ b/crates/pumpkin-core/src/world/tests/sculk_catalyst_order_tests.rs
+@@ -115,3 +115,93 @@
+     );
+     Ok(())
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn catalyst_chunk_published_after_island_plan_cannot_bloom_in_a_parallel_turn()
++-> Result<(), Box<dyn std::error::Error>> {
++    let folder = tempfile::tempdir()?;
++    let server = test_support::server(&folder).await?;
++    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++    let near = Vector2::new(0, 0);
++    let neighbor = Vector2::new(1, 0);
++    let death = BlockPos::new(13, 64, 5);
++    let catalyst = BlockPos::new(17, 64, 5);
++    world
++        .level
++        .insert_loaded_chunk(near, ChunkData::empty_sync(0, 0));
++    test_support::load_entities(&world, near);
++    *world.active_chunks.write().unwrap() = Arc::new(rustc_hash::FxHashSet::from_iter([near]));
++
++    // Construct the persisted snapshot off-world. Publish it only after the plan, as
++    // get_or_fetch_chunk can do after its await. The explicit order avoids timing races.
++    let right = ChunkData::empty_sync(1, 0);
++    right.set_block_absolute_y(1, 64, 5, Block::SCULK_CATALYST.default_state.id);
++    let mut data = NbtCompound::new();
++    data.put_string("id", SculkCatalystBlockEntity::ID.into());
++    data.put_int("x", catalyst.0.x);
++    data.put_int("y", catalyst.0.y);
++    data.put_int("z", catalyst.0.z);
++    data.put_list("cursors", Vec::new());
++    right
++        .pending_block_entities
++        .lock()
++        .unwrap()
++        .insert(catalyst, data);
++    assert!(!world.level.is_chunk_loaded(&neighbor));
++
++    let bystanders: Vec<Arc<dyn EntityBase>> = (0..16)
++        .map(|index| {
++            Arc::new(Entity::new(
++                world.clone(),
++                Vector3::new(13.5 + f64::from(index) * 256.0, 64.0, 5.5),
++                &EntityType::PIG,
++            )) as Arc<dyn EntityBase>
++        })
++        .collect();
++    let zombie = ZombieEntity::new(Entity::new(
++        world.clone(),
++        death.to_centered_f64(),
++        &EntityType::ZOMBIE,
++    ));
++    assert!(world.spawn_entity(zombie.clone()));
++    let expected = zombie.get_experience_reward(None);
++    assert!(expected > 0);
++    let mut entities = bystanders;
++    entities.push(zombie.clone());
++    let tickable = entities.iter().collect::<Vec<_>>();
++    let config = EntityIslandsConfig::default();
++    let plugins = PluginManager::new(Vec::new());
++    let was_parallel = world
++        .plan_entity_islands(&plugins, &config, &entities, &tickable, &[])
++        .is_some_and(|plan| plan.islands.len() > 1);
++
++    world.level.insert_loaded_chunk(neighbor, right);
++    assert!(world.level.is_chunk_loaded(&neighbor));
++    assert!(!world.active_chunks.read().unwrap().contains(&neighbor));
++    assert!(world.get_live_block_entity(&catalyst).is_none());
++    zombie
++        .get_living_entity()
++        .ok_or("missing living entity")?
++        .on_death(DamageType::GENERIC_KILL, None, None);
++    let bloomed =
++        SculkCatalystLikeProperties::from_state_id(world.get_block_state_id(&catalyst)).bloom;
++    if bloomed {
++        assert!(world.get_live_block_entity(&catalyst).is_some());
++        let data = world
++            .get_block_entity_nbt(&catalyst)
++            .ok_or("missing catalyst snapshot")?;
++        let cursors = data.get_list("cursors").ok_or("missing charge list")?;
++        assert_eq!(cursors.len(), 1);
++        let NbtTag::Compound(cursor) = &cursors[0] else {
++            return Err("expected a cursor compound".into());
++        };
++        assert_eq!(cursor.get_int("charge"), Some(expected as i32));
++        assert!(world.is_block_tick_scheduled(&catalyst, &Block::SCULK_CATALYST));
++    }
++    server.shutdown().await;
++    assert!(
++        !was_parallel || !bloomed,
++        "newly published catalyst could bloom after planning a parallel entity turn"
++    );
++    Ok(())
++}
