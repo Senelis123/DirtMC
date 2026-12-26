@@ -1,0 +1,65 @@
+diff --git a/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs b/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs
+index 5f46b5fd..83e76d3f 100644
+--- a/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs
++++ b/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs
+@@ -327,6 +327,60 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_compare_shrieker_filters_and_shriek_duration()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let f = Fixture::new().await?;
++        let block = &Block::SCULK_SHRIEKER;
++        let mut props = SculkShriekerLikeProperties::default(block);
++        props.can_summon = false;
++        f.world.set_block_state(
++            &f.pos,
++            props.to_state_id(block),
++            BlockFlags::NOTIFY_LISTENERS,
++        );
++        f.player
++            .get_entity()
++            .set_pos(f.pos.to_centered_f64().add_raw(-12.0, 0.0, 0.0));
++        let player = Some(f.player.as_ref() as &dyn EntityBase);
++        let click = GameEvent::SculkSensorTendrilsClicking;
++        let center = f.pos.to_centered_f64();
++        let occluder = f.pos.add(2, 0, 0);
++        f.emit(click, None, center.add_raw(4.0, 0.0, 0.0));
++        for elapsed in 1..=126 {
++            f.world.tick(&f.server);
++            assert_eq!(
++                f.shrieking(),
++                (36..126).contains(&elapsed),
++                "shrieker at tick {elapsed}"
++            );
++            match elapsed {
++                6 => f.emit(GameEvent::Step, player, center.add_raw(4.0, 0.0, 0.0)),
++                12 => f.emit(click, player, center.add_raw(9.0, 0.0, 0.0)),
++                22 => {
++                    f.world.set_block_state(
++                        &occluder,
++                        Block::WHITE_WOOL.default_state.id,
++                        BlockFlags::NOTIFY_LISTENERS,
++                    );
++                    f.emit(click, player, center.add_raw(4.0, 0.0, 0.0));
++                }
++                28 => {
++                    f.world.set_block_state(
++                        &occluder,
++                        Block::STONE.default_state.id,
++                        BlockFlags::NOTIFY_LISTENERS,
++                    );
++                    f.emit(click, player, center.add_raw(8.0, 0.0, 0.0));
++                }
++                36 => assert_eq!(f.saved().get_int("warning_level").unwrap_or(0), 0),
++                _ => {}
++            }
++        }
++        f.server.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn sensor_dependency_four_tick_travel() -> Result<(), Box<dyn std::error::Error>> {
+         let f = Fixture::new().await?;
