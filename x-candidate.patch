@@ -1,0 +1,137 @@
+--- a/crates/pumpkin-util/src/noise/perlin.rs
++++ b/crates/pumpkin-util/src/noise/perlin.rs
+@@ -299,6 +299,45 @@
+     }
+ }
+ 
++// The horizontal X coordinates are identical across Z rows. Compute each
++// X permutation and interpolation weight once per volume.
++#[derive(Clone, Copy, Default)]
++struct VolumeX {
++    x0: i32,
++    x1: i32,
++    relative_x: f32,
++    alpha_x: f32,
++}
++
++impl PerlinNoise {
++    fn volume_x_samples<'a>(
++        &self,
++        volume: &DensityVolume,
++        xz_scale: f64,
++        scratch: &'a mut [VolumeX; 16],
++    ) -> std::borrow::Cow<'a, [VolumeX]> {
++        let sample = |index_x| {
++            let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
++            let floor_x = floor_to_i32(x);
++            let relative_x = (x - f64::from(floor_x)) as f32;
++            VolumeX {
++                x0: self.permute(floor_x),
++                x1: self.permute(floor_x + 1),
++                relative_x,
++                alpha_x: smoothstep(relative_x),
++            }
++        };
++        if let Some(cols) = scratch.get_mut(..volume.size_x) {
++            for (index, col) in cols.iter_mut().enumerate() {
++                *col = sample(index);
++            }
++            std::borrow::Cow::Borrowed(cols)
++        } else {
++            std::borrow::Cow::Owned((0..volume.size_x).map(sample).collect())
++        }
++    }
++}
++
+ impl Noise for PerlinNoise {
+     fn get(&self, x: f64, y: f64, z: f64) -> f32 {
+         let x = wrap(x) + self.offset_x;
+@@ -323,6 +362,11 @@
+         y_scale: f64,
+         amplitude: f32,
+     ) {
++        if volume.size_z == 0 {
++            return;
++        }
++        let mut x_scratch = [VolumeX::default(); 16];
++        let x_samples = self.volume_x_samples(volume, xz_scale, &mut x_scratch);
+         let mut corners = Corners::zero();
+         if y_scale == 0.0 && volume.size_y > 1 {
+             let y = self.offset_y;
+@@ -335,13 +379,13 @@
+                 let floor_z = floor_to_i32(z);
+                 let relative_z = (z - f64::from(floor_z)) as f32;
+                 let alpha_z = smoothstep(relative_z);
+-                for index_x in 0..volume.size_x {
+-                    let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
+-                    let floor_x = floor_to_i32(x);
+-                    let relative_x = (x - f64::from(floor_x)) as f32;
+-                    let x0 = self.permute(floor_x);
+-                    let x1 = self.permute(floor_x + 1);
+-                    let alpha_x = smoothstep(relative_x);
++                for &VolumeX {
++                    x0,
++                    x1,
++                    relative_x,
++                    alpha_x,
++                } in x_samples.iter()
++                {
+                     self.corners(
+                         x0,
+                         x1,
+@@ -373,13 +417,13 @@
+             let floor_z = floor_to_i32(z);
+             let relative_z = (z - f64::from(floor_z)) as f32;
+             let alpha_z = smoothstep(relative_z);
+-            for index_x in 0..volume.size_x {
+-                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
+-                let floor_x = floor_to_i32(x);
+-                let relative_x = (x - f64::from(floor_x)) as f32;
+-                let x0 = self.permute(floor_x);
+-                let x1 = self.permute(floor_x + 1);
+-                let alpha_x = smoothstep(relative_x);
++            for &VolumeX {
++                x0,
++                x1,
++                relative_x,
++                alpha_x,
++            } in x_samples.iter()
++            {
+                 let mut last_floor_y = i32::MIN;
+                 for &(floor_y, alpha_y, relative_y) in y_samples.iter() {
+                     if last_floor_y != floor_y {
+@@ -461,6 +505,13 @@
+         y_scale: f64,
+         amplitude: f32,
+     ) {
++        if volume.size_z == 0 {
++            return;
++        }
++        let mut x_scratch = [VolumeX::default(); 16];
++        let x_samples = self
++            .noise
++            .volume_x_samples(volume, xz_scale, &mut x_scratch);
+         let mut corners = Corners::zero();
+         let mut y_scratch = [(0, 0.0, 0.0); 64];
+         let y_samples = volume_y_samples(volume, &mut y_scratch, |block_y| {
+@@ -479,13 +530,13 @@
+             let floor_z = floor_to_i32(z);
+             let relative_z = (z - f64::from(floor_z)) as f32;
+             let alpha_z = smoothstep(relative_z);
+-            for index_x in 0..volume.size_x {
+-                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.noise.offset_x;
+-                let floor_x = floor_to_i32(x);
+-                let relative_x = (x - f64::from(floor_x)) as f32;
+-                let x0 = self.noise.permute(floor_x);
+-                let x1 = self.noise.permute(floor_x + 1);
+-                let alpha_x = smoothstep(relative_x);
++            for &VolumeX {
++                x0,
++                x1,
++                relative_x,
++                alpha_x,
++            } in x_samples.iter()
++            {
+                 let mut last_floor_y = i32::MIN;
+                 for &(floor_y, alpha_y, fudged_relative_y) in y_samples.iter() {
+                     if last_floor_y != floor_y {
