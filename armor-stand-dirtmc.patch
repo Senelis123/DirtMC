@@ -1,0 +1,112 @@
+diff --git a/crates/pumpkin-core/src/entity/decoration/armor_stand.rs b/crates/pumpkin-core/src/entity/decoration/armor_stand.rs
+index b397e3b4..d3df6402 100644
+--- a/crates/pumpkin-core/src/entity/decoration/armor_stand.rs
++++ b/crates/pumpkin-core/src/entity/decoration/armor_stand.rs
+@@ -231,6 +231,22 @@ impl ArmorStandEntity {
+         // TODO: Implement equipment slots and make them drop all of their stored items.
+     }
+ 
++    fn apply_fire_damage(&self, amount: f32, cause: Option<&dyn EntityBase>) {
++        let entity = self.get_entity();
++        let remaining = self.living_entity.health.load() - amount;
++        if remaining <= 0.5 {
++            Self::on_break(entity);
++            super::kill_with_damage(self, &self.last_damage, cause);
++        } else {
++            self.living_entity.set_health(remaining);
++            entity.world.load().emit_game_event_with_context(
++                pumpkin_data::game_event::GameEvent::EntityDamage.name(),
++                entity.pos.load(),
++                &crate::world::game_event::GameEventContext::new(cause, None),
++            );
++        }
++    }
++
+     /// Spawns break particles at the armor stand's position.
+     fn spawn_break_particles(entity: &Entity) {
+         let world = entity.world.load();
+@@ -402,8 +418,20 @@ impl EntityBase for ArmorStandEntity {
+             return false;
+         }
+ 
+-        // TODO: IGNITES_ARMOR_STANDS (in_fire, campfire) - set on fire
+-        // TODO: BURNS_ARMOR_STANDS (on_fire) - reduce health
++        if damage_type.has_tag(&tag::DamageType::MINECRAFT_IGNITES_ARMOR_STANDS) {
++            if self.is_on_fire() {
++                self.apply_fire_damage(0.15, cause);
++            } else {
++                self.set_on_fire_for(5.0);
++            }
++            return false;
++        }
++        if damage_type.has_tag(&tag::DamageType::MINECRAFT_BURNS_ARMOR_STANDS)
++            && self.living_entity.health.load() > 0.5
++        {
++            self.apply_fire_damage(4.0, cause);
++            return false;
++        }
+ 
+         let can_break = damage_type.has_tag(&tag::DamageType::MINECRAFT_CAN_BREAK_ARMOR_STAND);
+         let always_kills =
+@@ -482,3 +510,61 @@ pub enum ArmorStandFlags {
+     /// Marker Flag
+     Marker = 16,
+ }
++
++#[cfg(test)]
++mod armor_stand_fire_parity {
++    use super::*;
++    use crate::{entity::ai::test_support, test_support::TestWorld};
++    use pumpkin_util::math::position::BlockPos;
++    use pumpkin_world::chunk::ChunkData;
++    use std::sync::Arc;
++
++    #[tokio::test]
++    async fn armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold() {
++        let world = TestWorld::new();
++        let site = BlockPos::new(8, 64, 8);
++        let chunk = site.chunk_position();
++        world
++            .level
++            .loaded_chunks
++            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        test_support::load_entities(&world, chunk);
++        let spawn = |pos: BlockPos| {
++            let stand = Arc::new(ArmorStandEntity::new(Entity::new(
++                world.clone(),
++                pos.to_centered_f64(),
++                &EntityType::ARMOR_STAND,
++            )));
++            assert!(world.spawn_entity(stand.clone()));
++            stand
++        };
++        let stand = spawn(site);
++        let health = || stand.living_entity.health.load();
++        let original = health();
++        let near = |found: f32, expected: f32| {
++            assert!((found - expected).abs() < 0.0001, "expected {expected}, found {found}");
++        };
++        assert!(!stand.damage(stand.as_ref(), 19.0, DamageType::IN_FIRE));
++        assert_eq!(
++            stand.get_entity().fire_ticks.load(Ordering::Relaxed),
++            100,
++            "first armor stand contact should ignite for 100 ticks"
++        );
++        assert!(stand.is_on_fire());
++        near(health(), original);
++        assert!(!stand.damage(stand.as_ref(), 19.0, DamageType::CAMPFIRE));
++        near(health(), original - 0.15);
++        assert!(!stand.damage(stand.as_ref(), 19.0, DamageType::ON_FIRE));
++        near(health(), original - 0.15 - 4.0);
++        assert!(!stand.get_entity().is_removed());
++        stand.living_entity.set_health(4.5);
++        assert!(!stand.damage(stand.as_ref(), 0.01, DamageType::ON_FIRE));
++        assert!(stand.get_entity().is_removed());
++
++        let edge = spawn(BlockPos::new(10, 64, 8));
++        edge.living_entity.set_health(0.5);
++        assert!(!edge.damage(edge.as_ref(), 19.0, DamageType::ON_FIRE));
++        assert!(!edge.get_entity().is_removed());
++        near(edge.living_entity.health.load(), 0.5);
++    }
++}
