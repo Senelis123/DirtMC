@@ -1,0 +1,163 @@
+diff --git a/crates/pumpkin-world/src/generation/surface/mod.rs b/crates/pumpkin-world/src/generation/surface/mod.rs
+index 7d5b30d9..8810f775 100644
+--- a/crates/pumpkin-world/src/generation/surface/mod.rs
++++ b/crates/pumpkin-world/src/generation/surface/mod.rs
+@@ -59,18 +59,33 @@ pub struct MaterialRuleContext<'a> {
+     pub terrain_builder: &'a SurfaceTerrainBuilder,
+     pub sea_level: i32,
+     steep_material_condition: Option<bool>,
+-    /// Noise samplers built by [`test_noise_threshold`], keyed by noise parameter id.
+-    ///
+-    /// For generated constants, `DoublePerlinNoiseParameters::id` uniquely identifies
+-    /// the complete parameter set; generated surface rules only reference those constants.
+-    ///
+-    /// Building one is expensive and only depends on `random_deriver`, so they are
+-    /// reused for the lifetime of the context. Surface rules reference very few
+-    /// distinct noises, so a linear scan beats hashing here.
+-    noise_threshold_samplers: Vec<(usize, DoublePerlinNoiseSampler)>,
++    /// Generated noise parameter IDs identify complete noise parameter sets.
++    /// Only a few are used by one surface rule, so keep a small linear cache.
++    noise_threshold_samplers: Vec<NoiseThresholdSampler>,
+     pub vein_context: Option<&'a mut VeinContext<'a>>,
+ }
+ 
++struct NoiseThresholdSampler {
++    id: usize,
++    sampler: DoublePerlinNoiseSampler,
++    last_column: Option<(i32, i32, f32)>,
++}
++
++impl NoiseThresholdSampler {
++    fn get(&mut self, x: i32, z: i32) -> f32 {
++        if let Some((last_x, last_z, value)) = self.last_column
++            && (last_x, last_z) == (x, z)
++        {
++            return value;
++        }
++        // Threshold rules always sample Y = 0. Reuse the noise value, not the
++        // threshold result, since multiple rules share a noise with different bounds.
++        let value = self.sampler.sample(f64::from(x), 0.0, f64::from(z));
++        self.last_column = Some((x, z, value));
++        value
++    }
++}
++
+ pub struct VeinContext<'a> {
+     pub volume: DensityVolume,
+     pub vein_toggle: DensityBuffer,
+@@ -477,11 +492,13 @@ pub fn test_noise_threshold(
+     condition: &NoiseThresholdMaterialCondition,
+     context: &mut MaterialRuleContext,
+ ) -> bool {
+-    let cached = context
++    let entry = if let Some(index) = context
+         .noise_threshold_samplers
+         .iter()
+-        .position(|(id, _)| *id == condition.noise.id);
+-    let index = cached.unwrap_or_else(|| {
++        .position(|entry| entry.id == condition.noise.id)
++    {
++        &mut context.noise_threshold_samplers[index]
++    } else {
+         let sampler = DoublePerlinNoiseBuilder::get_noise_sampler(
+             context.random_deriver,
+             context.legacy_random_source,
+@@ -490,14 +507,15 @@ pub fn test_noise_threshold(
+         );
+         context
+             .noise_threshold_samplers
+-            .push((condition.noise.id, sampler));
+-        context.noise_threshold_samplers.len() - 1
+-    });
+-    let value = f64::from(context.noise_threshold_samplers[index].1.sample(
+-        context.block_pos_x as f64,
+-        0.0,
+-        context.block_pos_z as f64,
+-    ));
++            .push(NoiseThresholdSampler {
++                id: condition.noise.id,
++                sampler,
++                last_column: None,
++            });
++        let index = context.noise_threshold_samplers.len() - 1;
++        &mut context.noise_threshold_samplers[index]
++    };
++    let value = f64::from(entry.get(context.block_pos_x, context.block_pos_z));
+     value >= condition.min_threshold && value <= condition.max_threshold
+ }
+ 
+@@ -584,3 +602,74 @@ pub fn test_vertical_gradient(
+         random.next_f32() < mapped
+     }
+ }
++
++#[cfg(test)]
++mod threshold_cache_tests {
++    use super::*;
++    use pumpkin_data::chunk::DoublePerlinNoiseParameters;
++    use pumpkin_util::random::xoroshiro128::Xoroshiro;
++
++    #[test]
++    fn cached_noise_thresholds_keep_exact_samples_across_columns_and_bounds() {
++        for legacy in [false, true] {
++            let seed = 17;
++            let splitter = Xoroshiro::from_seed(seed).next_splitter();
++            let builder = SurfaceTerrainBuilder::new(&splitter);
++            let make = |noise: &DoublePerlinNoiseParameters| {
++                DoublePerlinNoiseBuilder::get_noise_sampler(&splitter, legacy, seed, noise)
++            };
++            let surface = make(&DoublePerlinNoiseParameters::SURFACE);
++            let secondary = make(&DoublePerlinNoiseParameters::SURFACE_SECONDARY);
++            let mut context = MaterialRuleContext::new(
++                -64, 384, &splitter, legacy, seed, &builder, &surface, &secondary, 63,
++            );
++            let reference = [
++                make(&DoublePerlinNoiseParameters::CALCITE),
++                make(&DoublePerlinNoiseParameters::GRAVEL),
++            ];
++            for (x, z) in [
++                (-30_000_000, 30_000_000),
++                (-30_000_000, 29_999_999),
++                (-29_999_999, 29_999_999),
++                (0, 0),
++                (5, -19),
++                (-401, 72),
++                (0, 0),
++            ] {
++                context.init_horizontal(x, z);
++                for y in [-64, -1, 0, 63, 240, 319] {
++                    context.init_vertical(1, 1, y, i32::MIN);
++                    for (i, noise) in [
++                        DoublePerlinNoiseParameters::CALCITE,
++                        DoublePerlinNoiseParameters::GRAVEL,
++                    ]
++                    .into_iter()
++                    .enumerate()
++                    {
++                        let expected =
++                            f64::from(reference[i].sample(f64::from(x), 0.0, f64::from(z)));
++                        let id = noise.id;
++                        let mut rule = NoiseThresholdMaterialCondition {
++                            noise,
++                            min_threshold: expected,
++                            max_threshold: expected,
++                        };
++                        assert!(test_noise_threshold(&rule, &mut context));
++                        rule.min_threshold = expected + 0.001;
++                        rule.max_threshold = expected + 1.0;
++                        assert!(!test_noise_threshold(&rule, &mut context));
++                        let entry = context
++                            .noise_threshold_samplers
++                            .iter()
++                            .find(|e| e.id == id)
++                            .unwrap();
++                        let (cached_x, cached_z, cached) = entry.last_column.unwrap();
++                        assert_eq!((cached_x, cached_z), (x, z));
++                        assert_eq!(f64::from(cached).to_bits(), expected.to_bits());
++                    }
++                }
++            }
++            assert_eq!(context.noise_threshold_samplers.len(), 2);
++        }
++    }
++}
