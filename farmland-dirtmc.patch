@@ -42,7 +42,7 @@ index 6ce568b3..b5d55cce 100644
  
          args.block.default_state.id
 diff --git a/crates/pumpkin-core/src/block/blocks/farmland.rs b/crates/pumpkin-core/src/block/blocks/farmland.rs
-index b0baa5bc..ce22af8a 100644
+index b0baa5bc..ade6dcd5 100644
 --- a/crates/pumpkin-core/src/block/blocks/farmland.rs
 +++ b/crates/pumpkin-core/src/block/blocks/farmland.rs
 @@ -2,10 +2,13 @@ use std::sync::Arc;
@@ -106,7 +106,7 @@ index b0baa5bc..ce22af8a 100644
      }
  }
  
-+pub(super) fn convert_to_dirt(world: &World, pos: &BlockPos, source: Option<&dyn EntityBase>) {
++pub(super) fn convert_to_dirt(world: &Arc<World>, pos: &BlockPos, source: Option<&dyn EntityBase>) {
 +    let dirt = &Block::DIRT.default_state;
 +    push_entities_up(world, world.get_block_state(pos), dirt, pos);
 +    world.set_block_state(pos, dirt.id, BlockFlags::NOTIFY_ALL);
