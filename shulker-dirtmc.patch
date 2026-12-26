@@ -1,0 +1,430 @@
+diff --git a/crates/pumpkin-core/src/block/entities/shulker_box.rs b/crates/pumpkin-core/src/block/entities/shulker_box.rs
+index 87608ec9..7cdd9de3 100644
+--- a/crates/pumpkin-core/src/block/entities/shulker_box.rs
++++ b/crates/pumpkin-core/src/block/entities/shulker_box.rs
+@@ -1,5 +1,6 @@
+ use pumpkin_data::block_state::PistonBehavior;
+ use pumpkin_data::data_component_impl::ContainerImpl;
++use pumpkin_data::game_event::GameEvent;
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_data::sound::{Sound, SoundCategory};
+ use pumpkin_data::tag::Taggable;
+@@ -7,16 +8,22 @@ use pumpkin_nbt::compound::NbtCompound;
+ use pumpkin_util::math::position::BlockPos;
+ use std::any::Any;
+ use std::sync::RwLock;
+-use std::sync::atomic::{AtomicBool, Ordering};
+-use std::{array::from_fn, sync::Arc};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::{
++    array::from_fn,
++    sync::{Arc, Weak},
++};
+ 
+ use crate::block::entities::BlockEntity;
+ use crate::block::viewer::{ViewerCountListener, ViewerCountTracker, ViewerCountTrackerExt};
+-use crate::entity::mob::shulker::ShulkerEntity;
+-use crate::world::{BlockFlags, World};
++use crate::entity::{mob::shulker::ShulkerEntity, player::Player};
++use crate::world::{BlockFlags, World, game_event::GameEventContext};
+ use crossbeam::atomic::AtomicCell;
+ use pumpkin_data::{FacingExt, block_properties::ShulkerBoxProperties};
+-use pumpkin_inventory::{Clearable, Inventory, sync_write_items_to_nbt};
++use pumpkin_inventory::{
++    Clearable, Inventory, generic_container_screen_handler::GenericContainerScreenHandler,
++    screen_handler::ScreenHandler, sync_write_items_to_nbt,
++};
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum AnimationStatus {
+@@ -36,6 +43,8 @@ pub struct ShulkerBoxBlockEntity {
+ 
+     // Viewer
+     pub viewers: ViewerCountTracker,
++    // Only screens accepted by the server, not tentative handlers later vetoed by plugins.
++    event_viewers: AtomicUsize,
+     pub metadata: super::ContainerMetadata,
+ }
+ 
+@@ -60,6 +69,7 @@ impl BlockEntity for ShulkerBoxBlockEntity {
+             animation: AtomicCell::new(AnimationStatus::Closed),
+             progress: AtomicCell::new(0.0),
+             viewers: ViewerCountTracker::new(),
++            event_viewers: AtomicUsize::new(0),
+             metadata: super::ContainerMetadata::from_nbt(nbt),
+         };
+ 
+@@ -194,12 +204,10 @@ impl BlockEntity for ShulkerBoxBlockEntity {
+ impl ViewerCountListener for ShulkerBoxBlockEntity {
+     fn on_container_open(&self, world: &Arc<World>, position: &BlockPos) {
+         Self::play_sound(world, position, 1);
+-        // TODO: this.world.emitGameEvent(player, GameEvent.CONTAINER_OPEN, this.pos);
+     }
+ 
+     fn on_container_close(&self, world: &Arc<World>, position: &BlockPos) {
+         Self::play_sound(world, position, 0);
+-        // TODO: this.world.emitGameEvent(player, GameEvent.CONTAINER_CLOSE, this.pos);
+     }
+ 
+     fn on_viewer_count_update(&self, world: &Arc<World>, position: &BlockPos, old: u16, new: u16) {
+@@ -228,6 +236,7 @@ impl ShulkerBoxBlockEntity {
+             animation: AtomicCell::new(AnimationStatus::Closed),
+             progress: AtomicCell::new(0.0),
+             viewers: ViewerCountTracker::new(),
++            event_viewers: AtomicUsize::new(0),
+             metadata: super::ContainerMetadata::default(),
+         }
+     }
+@@ -323,6 +332,85 @@ impl ShulkerBoxBlockEntity {
+     }
+ }
+ 
++/// Tracks one accepted Shulker menu, retaining the exact box rather than trusting its position
++/// to still identify the same inventory when the player closes the screen.
++#[derive(Clone)]
++pub(crate) struct ShulkerViewerSession {
++    world: Weak<World>,
++    entity: Arc<dyn BlockEntity>,
++}
++
++impl ShulkerViewerSession {
++    pub(crate) fn accept(
++        world: &Arc<World>,
++        pos: BlockPos,
++        handler: &dyn ScreenHandler,
++    ) -> Option<(Self, bool)> {
++        let handler = handler
++            .as_any()
++            .downcast_ref::<GenericContainerScreenHandler>()?;
++        if handler.is_spectator || !handler.inventory.as_any().is::<ShulkerBoxBlockEntity>() {
++            return None;
++        }
++        let entity = world.get_live_block_entity(&pos)?;
++        let shulker = entity.as_any().downcast_ref::<ShulkerBoxBlockEntity>()?;
++        let inventory = entity.clone().get_inventory()?;
++        if !Arc::ptr_eq(&inventory, &handler.inventory) {
++            return None;
++        }
++        let previous = shulker
++            .event_viewers
++            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
++                count.checked_add(1)
++            })
++            .ok()?;
++        Some((
++            Self {
++                world: Arc::downgrade(world),
++                entity,
++            },
++            previous == 0,
++        ))
++    }
++
++    pub(crate) fn send_open(&self, player: &Player) {
++        self.send_event(GameEvent::ContainerOpen, player);
++    }
++
++    pub(crate) fn close(self, player: &Player) {
++        let Some(shulker) = self.entity.as_any().downcast_ref::<ShulkerBoxBlockEntity>() else {
++            return;
++        };
++        let previous =
++            shulker
++                .event_viewers
++                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
++                    count.checked_sub(1)
++                });
++        if previous == Ok(1) {
++            self.send_event(GameEvent::ContainerClose, player);
++        }
++    }
++
++    fn send_event(&self, event: GameEvent, player: &Player) {
++        let Some(world) = self.world.upgrade() else {
++            return;
++        };
++        let pos = self.entity.get_position();
++        if !world
++            .get_live_block_entity(&pos)
++            .is_some_and(|entity| Arc::ptr_eq(&entity, &self.entity))
++        {
++            return;
++        }
++        world.emit_game_event_with_context(
++            event.name(),
++            pos.to_centered_f64(),
++            &GameEventContext::new(Some(player), None),
++        );
++    }
++}
++
+ const SHULKER_SLOTS: [usize; ShulkerBoxBlockEntity::INVENTORY_SIZE] = [
+     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+     26,
+@@ -457,3 +545,183 @@ mod tests {
+         assert_eq!(nbt.get_string("CustomName"), Some("Box"));
+     }
+ }
++
++#[cfg(test)]
++mod shulker_event_parity {
++    use super::*;
++    use crate::block::GetScreenHandlerFactoryArgs;
++    use crate::block::blocks::shulker_box::ShulkerBoxBlock;
++    use crate::entity::{EntityBase, ai::test_support, player::Player};
++    use crate::plugin::api::events::inventory::inventory_open::InventoryOpenEvent;
++    use crate::plugin::{BoxFuture, EventRwHandler, api::events::EventPriority};
++    use crate::server::Server;
++    use crate::world::game_event::{GameEventContext, GameEventListener};
++    use pumpkin_data::{Block, game_event::GameEvent};
++    use pumpkin_util::GameMode;
++    use pumpkin_util::math::vector3::Vector3;
++    use pumpkin_world::{chunk::ChunkData, dimension::Dimension};
++    use std::sync::Mutex;
++
++    type Heard = (GameEvent, uuid::Uuid, Vector3<f64>);
++
++    struct Recorder {
++        pos: BlockPos,
++        heard: Mutex<Vec<Heard>>,
++    }
++
++    impl BlockEntity for Recorder {
++        fn write_nbt(&self, _nbt: &mut NbtCompound) {}
++        fn from_nbt(_nbt: &NbtCompound, pos: BlockPos) -> Self {
++            Self {
++                pos,
++                heard: Mutex::new(Vec::new()),
++            }
++        }
++        fn resource_location(&self) -> &'static str {
++            "dirtmc:shulker_event_recorder"
++        }
++        fn get_position(&self) -> BlockPos {
++            self.pos
++        }
++        fn game_event_listener(&self) -> Option<&dyn GameEventListener> {
++            Some(self)
++        }
++        fn as_any(&self) -> &dyn std::any::Any {
++            self
++        }
++    }
++
++    impl GameEventListener for Recorder {
++        fn listener_position(&self) -> Vector3<f64> {
++            self.pos.to_centered_f64()
++        }
++        fn listener_radius(&self) -> i32 {
++            16
++        }
++        fn handle_game_event(
++            &self,
++            _world: &World,
++            event: GameEvent,
++            context: &GameEventContext<'_>,
++            source_position: Vector3<f64>,
++        ) -> bool {
++            if matches!(event, GameEvent::ContainerOpen | GameEvent::ContainerClose) {
++                let Some(source) = context.source_entity else {
++                    return false;
++                };
++                self.heard.lock().unwrap().push((
++                    event,
++                    source.get_entity().entity_uuid,
++                    source_position,
++                ));
++            }
++            true
++        }
++    }
++
++    struct CancelNextOpen(AtomicBool);
++
++    impl EventRwHandler<InventoryOpenEvent> for CancelNextOpen {
++        fn handle<'a>(
++            &'a self,
++            _server: &'a Arc<Server>,
++            event: &'a mut InventoryOpenEvent,
++        ) -> BoxFuture<'a, ()> {
++            Box::pin(async move {
++                if self.0.swap(false, Ordering::Relaxed) {
++                    event.cancelled = true;
++                }
++            })
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn shulker_same_tick_events_from_first_and_last_viewers()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::block::BlockBehaviour;
++
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let pos = BlockPos::new(8, 64, 8);
++        let chunk = pos.chunk_position();
++        world
++            .level
++            .loaded_chunks
++            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        test_support::load_entities(&world, chunk);
++        world.set_block_state(
++            &pos,
++            Block::SHULKER_BOX.default_state.id,
++            BlockFlags::NOTIFY_ALL,
++        );
++        let recorder = Arc::new(Recorder {
++            pos: pos.east(),
++            heard: Mutex::new(Vec::new()),
++        });
++        // Register a custom listener in loaded block-entity storage without serializing fake NBT.
++        world
++            .block_entities
++            .entry(chunk)
++            .or_default()
++            .insert(recorder.pos, recorder.clone());
++
++        let (first, _first_peer) =
++            test_support::java_sound_recipient(&server, &world, "ShulkerFirst")?;
++        let (last, _last_peer) =
++            test_support::java_sound_recipient(&server, &world, "ShulkerLast")?;
++        let (spectator, _spectator_peer) =
++            test_support::java_sound_recipient(&server, &world, "ShulkerSpectator")?;
++        spectator.gamemode.store(GameMode::Spectator);
++        server.plugin_manager.register_blocking(
++            Arc::new(CancelNextOpen(AtomicBool::new(true))),
++            EventPriority::Highest,
++            None,
++        );
++        let open = |player: &Arc<Player>| {
++            let factory = ShulkerBoxBlock
++                .get_screen_handler_factory(GetScreenHandlerFactoryArgs {
++                    server: &server,
++                    world: &world,
++                    block: &Block::SHULKER_BOX,
++                    position: &pos,
++                    player,
++                })
++                .expect("placed shulker must provide a menu factory");
++            player
++                .open_handled_screen(factory.as_ref(), Some(pos))
++                .is_some()
++        };
++
++        assert!(!open(&first));
++        assert!(
++            recorder.heard.lock().unwrap().is_empty(),
++            "vetoed shulker open generated an event"
++        );
++        assert!(open(&first));
++        assert!(open(&last));
++        assert!(open(&spectator));
++        first.close_handled_screen();
++        spectator.close_handled_screen();
++        last.close_handled_screen();
++
++        assert_eq!(
++            recorder.heard.lock().unwrap().as_slice(),
++            &[
++                (
++                    GameEvent::ContainerOpen,
++                    first.get_entity().entity_uuid,
++                    pos.to_centered_f64()
++                ),
++                (
++                    GameEvent::ContainerClose,
++                    last.get_entity().entity_uuid,
++                    pos.to_centered_f64()
++                ),
++            ],
++            "shulker must emit exactly one sourced open and one sourced close in the same tick"
++        );
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 9d43a3a1..5f262a1f 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -364,6 +364,7 @@ use pumpkin_world::world::BlockFlags;
+ use crate::block;
+ use crate::block::blocks::bed::BedBlock;
+ use crate::block::blocks::straw_bed::StrawBedBlock;
++use crate::block::entities::shulker_box::ShulkerViewerSession;
+ use crate::command::context::command_source::CommandSource;
+ use crate::command::node::dispatcher::CommandDispatcher;
+ use crate::command::{CommandSender, client_suggestions};
+@@ -735,6 +736,7 @@ pub struct Player {
+     pub open_container: AtomicCell<Option<u64>>,
+     /// The block position of the currently open container screen (if any).
+     pub open_container_pos: AtomicCell<Option<BlockPos>>,
++    shulker_viewer_session: Mutex<Option<ShulkerViewerSession>>,
+     /// Sync id and Bedrock equipment slot of an open mount screen.
+     bedrock_mount_screen: AtomicCell<Option<(u8, usize)>>,
+     /// The village position where Raid Omen was triggered.
+@@ -1104,6 +1106,7 @@ impl Player {
+             fall_fly_ticks: AtomicI32::new(0),
+             open_container: AtomicCell::new(None),
+             open_container_pos: AtomicCell::new(None),
++            shulker_viewer_session: Mutex::new(None),
+             bedrock_mount_screen: AtomicCell::new(None),
+             raid_omen_position: AtomicCell::new(None),
+             entered_lava_pos: AtomicCell::new(None),
+@@ -8337,6 +8340,11 @@ impl Player {
+     }
+ 
+     pub fn on_handled_screen_closed(&self) {
++        let shulker_session = self
++            .shulker_viewer_session
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .take();
+         let current_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> = self
+             .current_screen_handler
+             .lock()
+@@ -8388,6 +8396,11 @@ impl Player {
+         self.open_container_pos.store(None);
+         self.bedrock_mount_screen.store(None);
+ 
++        // Event listeners may open or close a menu, so deliver after all screen locks are released.
++        if let Some(session) = shulker_session {
++            session.close(self);
++        }
++
+         // Spawn callbacks can close the player's current menu.
+         if let Some(payment) = payment {
+             self.drop_or_refund(payment);
+@@ -8532,12 +8545,29 @@ impl Player {
+             self.try_enqueue_packet_editioned(&java_packet, &bedrock_packet);
+ 
+             self.on_screen_handler_opened(&screen_handler);
++            let shulker = block_pos.and_then(|pos| {
++                let handler = screen_handler
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                ShulkerViewerSession::accept(&world, pos, &*handler)
++            });
+             *self
+                 .current_screen_handler
+                 .lock()
+                 .unwrap_or_else(std::sync::PoisonError::into_inner) = screen_handler;
+             self.open_container_pos.store(block_pos);
+-            Some(self.screen_handler_sync_id.load(Ordering::Relaxed))
++            if let Some((session, first)) = shulker {
++                let mut current_session = self
++                    .shulker_viewer_session
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                *current_session = Some(session.clone());
++                drop(current_session);
++                if first {
++                    session.send_open(self);
++                }
++            }
++            Some(sync_id)
+         } else {
+             if self.is_spectator() {
+                 self.send_system_message_raw(
