@@ -1,0 +1,109 @@
+diff --git a/crates/pumpkin-core/src/block/entities/sculk_sensor.rs b/crates/pumpkin-core/src/block/entities/sculk_sensor.rs
+index 2683987a..e7a8d99d 100644
+--- a/crates/pumpkin-core/src/block/entities/sculk_sensor.rs
++++ b/crates/pumpkin-core/src/block/entities/sculk_sensor.rs
+@@ -270,6 +270,104 @@ mod tests {
+         );
+     }
+ 
++    async fn vanilla_sensor_timing(calibrated: bool) -> Result<(), Box<dyn std::error::Error>> {
++        use pumpkin_data::block_properties::DaylightDetectorLikeProperties;
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        load_chunks(&world);
++        let (block, position, start, duration, power, frequency) = if calibrated {
++            let pos = BlockPos::new(1, 64, 3);
++            let block = &Block::CALIBRATED_SCULK_SENSOR;
++            let mut props = CalibratedSculkSensorLikeProperties::default(block);
++            props.facing = HorizontalFacing::North;
++            let input = pos.offset(BlockDirection::South.to_offset());
++            world.set_block_state(&pos, props.to_state_id(block), BlockFlags::NOTIFY_LISTENERS);
++            world.set_block_state(
++                &input,
++                Block::REDSTONE_BLOCK.default_state.id,
++                BlockFlags::NOTIFY_LISTENERS,
++            );
++            (block, pos, 12, 10, 4, 15)
++        } else {
++            let pos = BlockPos::new(5, 64, 5);
++            let block = &Block::SCULK_SENSOR;
++            world.set_block_state(&pos, block.default_state.id, BlockFlags::NOTIFY_LISTENERS);
++            (block, pos, 4, 30, 8, 12)
++        };
++        let event = |kind: GameEvent, dx, dy| {
++            world.emit_game_event_with_context(
++                kind.name(),
++                position.to_centered_f64().add_raw(dx, dy, 0.0),
++                &GameEventContext::new(None, Some(Block::AIR.default_state)),
++            );
++        };
++        if calibrated {
++            event(GameEvent::Step, 1.0, 0.0);
++            event(GameEvent::Explode, 0.0, 12.0);
++        } else {
++            event(GameEvent::BlockDestroy, 0.0, 0.0);
++            event(GameEvent::BlockDestroy, 4.0, 0.0);
++        }
++        for elapsed in 1..=start + duration + 10 {
++            world.tick(&server);
++            if calibrated && elapsed == 1 {
++                let input = position.offset(BlockDirection::South.to_offset());
++                let detector = &Block::DAYLIGHT_DETECTOR;
++                let mut signal = DaylightDetectorLikeProperties::default(detector);
++                signal.power = 7;
++                world.set_block_state(
++                    &input,
++                    signal.to_state_id(detector),
++                    BlockFlags::NOTIFY_LISTENERS,
++                );
++            }
++            let state = world.get_block_state(&position);
++            let (phase, observed_power) = if calibrated {
++                let props = CalibratedSculkSensorLikeProperties::from_state_id(state.id);
++                (props.sculk_sensor_phase, props.power)
++            } else {
++                let props = SculkSensorLikeProperties::from_state_id(state.id);
++                (props.sculk_sensor_phase, props.power)
++            };
++            let (want_phase, want_power, want_frequency) =
++                if elapsed < start || elapsed >= start + duration + 10 {
++                    (SculkSensorPhase::Inactive, 0, 0)
++                } else if elapsed < start + duration {
++                    (SculkSensorPhase::Active, power, frequency)
++                } else {
++                    (SculkSensorPhase::Cooldown, 0, 0)
++                };
++            assert_eq!(phase, want_phase, "phase at tick {elapsed}");
++            assert_eq!(observed_power, want_power, "power at tick {elapsed}");
++            assert_eq!(
++                SculkSensorBlock.get_comparator_output(GetComparatorOutputArgs {
++                    world: &world,
++                    block,
++                    state,
++                    position: &position,
++                    direction: BlockDirection::Up,
++                }),
++                Some(want_frequency),
++                "comparator at tick {elapsed}"
++            );
++        }
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_compare_sculk_sensor_power_and_cooldown()
++    -> Result<(), Box<dyn std::error::Error>> {
++        vanilla_sensor_timing(false).await
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_compare_calibrated_sensor_latches_input_on_emission()
++    -> Result<(), Box<dyn std::error::Error>> {
++        vanilla_sensor_timing(true).await
++    }
++
+     fn selected_event(nbt: &NbtCompound) -> Option<&NbtCompound> {
+         nbt.get_compound("listener")?
+             .get_compound("selector")?
