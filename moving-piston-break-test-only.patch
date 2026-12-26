@@ -1,3 +1,5 @@
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index cb33192b..78593f38 100644
 --- a/crates/pumpkin-core/src/world/tests/mod.rs
 +++ b/crates/pumpkin-core/src/world/tests/mod.rs
 @@ -1,4 +1,5 @@
@@ -8,13 +10,14 @@
  #[tokio::test]
 diff --git a/crates/pumpkin-core/src/world/tests/moving_piston_break_tests.rs b/crates/pumpkin-core/src/world/tests/moving_piston_break_tests.rs
 new file mode 100644
+index 00000000..b0306422
 --- /dev/null
 +++ b/crates/pumpkin-core/src/world/tests/moving_piston_break_tests.rs
 @@ -0,0 +1,85 @@
 +use crate::entity::ai::test_support;
 +use pumpkin_data::{
-+    Block, BlockDirection,
-+    block_properties::{MovingPistonLikeProperties, StickyPistonLikeProperties},
++    Block,
++    block_properties::{Facing, MovingPistonLikeProperties, StickyPistonLikeProperties},
 +    dimension::Dimension,
 +    entity::EntityType,
 +};
@@ -37,9 +40,9 @@ new file mode 100644
 +    test_support::load_entities(&world, chunk);
 +
 +    let mut prop = StickyPistonLikeProperties::default(&Block::PISTON);
-+    prop.facing = BlockDirection::East;
++    prop.facing = Facing::East;
 +    let mut moving = MovingPistonLikeProperties::default(&Block::MOVING_PISTON);
-+    moving.facing = BlockDirection::East;
++    moving.facing = Facing::East;
 +    for (position, is_extended) in [(base, true), (idle, false)] {
 +        prop.extended = is_extended;
 +        world.set_block_state(
