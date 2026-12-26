@@ -1,0 +1,94 @@
+name: Deepslate verification
+
+on:
+  push:
+    branches: [deepslate-benchmarks]
+    paths:
+      - '.github/workflows/deepslate-verify.yml'
+      - 'crates/pumpkin-world/src/biome/cached_chunk_resolver.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepslate-verification
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository == 'Senelis123/DeepslateMC' && github.actor == 'Senelis123'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    env:
+      RUST_VERSION: '1.101.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
+    steps:
+      - name: Fetch the exact branch candidate and upstream base
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init candidate
+          git -C candidate remote add origin https://github.com/Senelis123/DeepslateMC.git
+          git -C candidate fetch --depth=1 origin "$GITHUB_SHA"
+          git -C candidate checkout --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          git init base
+          git -C base remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
+          git -C base fetch --depth=1 origin "$UPSTREAM_BASE"
+          git -C base checkout --detach FETCH_HEAD
+          test "$(git -C base rev-parse HEAD)" = "$UPSTREAM_BASE"
+          cmp base/Cargo.lock candidate/Cargo.lock
+          git -C base submodule update --init --recursive --depth=1
+          git -C candidate submodule update --init --recursive --depth=1
+      - name: Install the fixed Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Verify biome kernel and plugin API contracts
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-world preserves_interpolated_biomes_and_palette_order
+          cargo +"$RUST_VERSION" run --locked -p pumpkin-codegen -- api check
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-api-compiler coverage::tests::dispatch_inventory
+      - name: Build both servers with the same release options
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/deepslate-target"
+          for source in base candidate; do
+            (cd "$source" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin)
+            install -m 0755 "$CARGO_TARGET_DIR/release/pumpkin" "$RUNNER_TEMP/pumpkin-$source"
+            sha256sum "$RUNNER_TEMP/pumpkin-$source"
+          done
+      - name: Run world GameTests against both builds
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          for source in base candidate; do
+            timeout 420s "$RUNNER_TEMP/pumpkin-$source" --tests \
+              --universe "$RUNNER_TEMP/gametest-$source" \
+              --report "$RUNNER_TEMP/gametest-$source.xml" \
+              --packs assets/tests/worldgen-datapacks
+          done
+      - name: Run the matched-build startup smoke benchmark
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          config = {label: {'engine': 'pumpkin', 'argv': [str(temp / f'pumpkin-{label}')]}
+                    for label in ('base', 'candidate')}
+          (temp / 'startup-builds.json').write_text(json.dumps(config))
+          PY
+          python3 benchmark_replay.py boot "$RUNNER_TEMP/startup-builds.json" \
+            "$RUNNER_TEMP/startup-benchmark" --repeat 5 --cpus 1
+          cat "$RUNNER_TEMP/startup-benchmark/results.json"
+      # No deployments, artifact publication, release jobs, secrets, or write tokens.
