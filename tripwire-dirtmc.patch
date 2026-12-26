@@ -1,0 +1,355 @@
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+index d9748140..5be122c6 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+@@ -1,18 +1,19 @@
+ use std::sync::Arc;
+ 
+-use pumpkin_data::item::Item;
+-use pumpkin_data::{Block, BlockDirection, BlockStateId, block_properties::HorizontalFacing};
++use pumpkin_data::{
++    Block, BlockDirection, BlockState, BlockStateId, block_properties::HorizontalFacing,
++};
+ use pumpkin_macros::pumpkin_block;
+ use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+ use pumpkin_world::{tick::TickPriority, world::BlockFlags};
+ 
+ use crate::{
+     block::{
+-        BlockBehaviour, BrokenArgs, GetInsideCollisionShapeArgs, GetStateForNeighborUpdateArgs,
++        BlockBehaviour, GetInsideCollisionShapeArgs, GetStateForNeighborUpdateArgs,
+         OnEntityCollisionArgs, OnPlaceArgs, OnScheduledTickArgs, OnStateReplacedArgs, PlacedArgs,
+     },
+-    entity::EntityBase,
+-    world::World,
++    entity::{EntityBase, player::Player},
++    world::{World, game_event::GameEventContext},
+ };
+ 
+ use super::tripwire_hook::TripwireHookBlock;
+@@ -25,15 +26,7 @@ pub struct TripwireBlock;
+ 
+ impl BlockBehaviour for TripwireBlock {
+     fn get_inside_collision_shape(&self, args: GetInsideCollisionShapeArgs<'_>) -> BoundingBox {
+-        let props = TripwireProperties::from_state_id(args.state.id);
+-        if props.attached {
+-            BoundingBox::new(
+-                Vector3::new(0.0, 0.0625, 0.0),
+-                Vector3::new(1.0, 0.15625, 1.0),
+-            )
+-        } else {
+-            BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.5, 1.0))
+-        }
++        Self::wire_shape(TripwireProperties::from_state_id(args.state.id).attached)
+     }
+ 
+     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
+@@ -91,24 +84,6 @@ impl BlockBehaviour for TripwireBlock {
+         Self::update(args.world, args.position, args.state_id);
+     }
+ 
+-    fn broken(&self, args: BrokenArgs<'_>) {
+-        let has_shears = args.player.inventory().held_item().get_item() == &Item::SHEARS;
+-        if has_shears {
+-            let mut props = TripwireProperties::from_state_id(args.state.id);
+-            props.disarmed = true;
+-            args.world.set_block_state(
+-                args.position,
+-                props.to_state_id(args.block),
+-                BlockFlags::empty(),
+-            );
+-            args.world.emit_game_event(
+-                pumpkin_data::game_event::GameEvent::Shear.name(),
+-                args.position.to_centered_f64(),
+-            );
+-            // TODO: Deduct 1 durability from held shears (skip in Creative mode).
+-        }
+-    }
+-
+     fn get_state_for_neighbor_update(
+         &self,
+         args: GetStateForNeighborUpdateArgs<'_>,
+@@ -135,7 +110,7 @@ impl BlockBehaviour for TripwireBlock {
+             return;
+         }
+ 
+-        let aabb = BoundingBox::from_block(args.position);
++        let aabb = Self::wire_shape(props.attached).at_pos(*args.position);
+         let has_entity = args
+             .world
+             .get_entities_at_box(&aabb)
+@@ -170,6 +145,41 @@ impl BlockBehaviour for TripwireBlock {
+ }
+ 
+ impl TripwireBlock {
++    /// Disarm a wire before it leaves the world so the removal sees a cut string.
++    pub(crate) fn disarm_before_break(
++        world: &Arc<World>,
++        position: &BlockPos,
++        state: &'static BlockState,
++        player: &Player,
++    ) -> Option<&'static BlockState> {
++        let mut props = TripwireProperties::from_state_id(state.id);
++        props.disarmed = true;
++        let disarmed = props.to_state_id(&Block::TRIPWIRE);
++        world.set_block_state_if(
++            position,
++            disarmed,
++            BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::FORCE_STATE,
++            |current| current == state.id,
++        )?;
++        world.emit_game_event_with_context(
++            pumpkin_data::game_event::GameEvent::Shear.name(),
++            position.to_centered_f64(),
++            &GameEventContext::new(Some(player), None),
++        );
++        Some(disarmed.to_state())
++    }
++
++    fn wire_shape(attached: bool) -> BoundingBox {
++        if attached {
++            BoundingBox::new(
++                Vector3::new(0.0, 0.0625, 0.0),
++                Vector3::new(1.0, 0.15625, 1.0),
++            )
++        } else {
++            BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.5, 1.0))
++        }
++    }
++
+     fn update(world: &Arc<World>, pos: &BlockPos, state_id: BlockStateId) {
+         for dir in [BlockDirection::South, BlockDirection::West] {
+             for i in 1..42 {
+@@ -207,8 +217,144 @@ impl TripwireBlock {
+         if block == &Block::TRIPWIRE_HOOK {
+             let props = TripwireHookProperties::from_state_id(state_id);
+             Some(props.facing) == facing.opposite().to_horizontal_facing()
+-        } else {
+-            block == &Block::TRIPWIRE
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        entity::{ai::test_support as ai_test, r#type::from_type},
++        test_support::TestServer,
++    };
++    use pumpkin_data::{
++        dimension::Dimension, entity::EntityType, item::Item, item_stack::ItemStack,
++    };
++    use pumpkin_inventory::Inventory as _;
++    use pumpkin_util::GameMode;
++    use pumpkin_world::chunk::ChunkData;
++    use uuid::Uuid;
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_shears_wear() -> Result<(), Box<dyn std::error::Error>> {
++        for (mode, expected) in [(GameMode::Survival, 1), (GameMode::Creative, 0)] {
++            assert_eq!(
++                tripwire_shears_break(mode).await?.0,
++                expected,
++                "shears wear in {mode:?}"
++            );
++        }
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_shears_disarm_precedes_removal() -> Result<(), Box<dyn std::error::Error>> {
++        let (_, gone, powered) = tripwire_shears_break(GameMode::Survival).await?;
++        assert!(gone, "cut wire should be removed");
++        assert!(!powered, "cut wire should not pulse hooks");
++        Ok(())
++    }
++
++    async fn tripwire_shears_break(
++        mode: GameMode,
++    ) -> Result<(i32, bool, bool), Box<dyn std::error::Error>> {
++        let directory = tempfile::tempdir()?;
++        let server = ai_test::server(&directory).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, _client) = ai_test::java_sound_recipient(&server, &world, "WireMiner")?;
++        player
++            .permission_lvl
++            .store(pumpkin_util::permission::PermissionLvl::Four);
++        let site = BlockPos::new(8, 64, 8);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        let east = site.offset(BlockDirection::East.to_offset());
++        let west = site.offset(BlockDirection::West.to_offset());
++        for (side, facing) in [
++            (BlockDirection::East, HorizontalFacing::West),
++            (BlockDirection::West, HorizontalFacing::East),
++        ] {
++            world.set_block_state(
++                &site.offset_dir(side.to_offset(), 2),
++                Block::STONE.default_state.id,
++                BlockFlags::NOTIFY_ALL,
++            );
++            let mut hook = TripwireHookProperties::default(&Block::TRIPWIRE_HOOK);
++            hook.facing = facing;
++            world.set_block_state(
++                &site.offset(side.to_offset()),
++                hook.to_state_id(&Block::TRIPWIRE_HOOK),
++                BlockFlags::NOTIFY_ALL,
++            );
++        }
++        let mut wire = TripwireProperties::default(&Block::TRIPWIRE);
++        wire.east = true;
++        wire.west = true;
++        player.gamemode.store(mode);
++        player
++            .inventory()
++            .set_stack(0, ItemStack::new(1, &Item::SHEARS));
++        world.set_block_state(
++            &site,
++            wire.to_state_id(&Block::TRIPWIRE),
++            BlockFlags::NOTIFY_ALL,
++        );
++        let hooks = || {
++            [west, east]
++                .map(|p| TripwireHookProperties::from_state_id(world.get_block_state_id(&p)))
++        };
++        assert!(
++            hooks().iter().all(|hook| hook.attached && !hook.powered),
++            "expected live but unpowered fixture"
++        );
++        assert!(player.break_block(&world, &site));
++        Ok((
++            player.inventory().held_item().get_damage(),
++            world.get_block(&site) == &Block::AIR,
++            hooks().iter().any(|hook| hook.powered),
++        ))
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_recheck_uses_current_shape() {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let site = BlockPos::new(4, 64, 5);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        let cases = [
++            (true, 0.4, false),
++            (true, 0.1, true),
++            (false, 0.4, true),
++            (false, 0.6, false),
++        ];
++        for (i, (attached, feet_y, expected_power)) in cases.into_iter().enumerate() {
++            let position = BlockPos::new(4 + (i as i32) * 3, 64, 5);
++            let mut props = TripwireProperties::default(&Block::TRIPWIRE);
++            props.attached = attached;
++            props.powered = true;
++            let state_id = props.to_state_id(&Block::TRIPWIRE);
++            world.set_block_state(&position, state_id, BlockFlags::empty());
++            let feet = position.to_f64() + Vector3::new(0.5, feet_y, 0.5);
++            let stand = from_type(&EntityType::ARMOR_STAND, feet, &world, Uuid::new_v4());
++            assert!(world.add_entity_silent(stand));
++            TripwireBlock.on_scheduled_tick(OnScheduledTickArgs {
++                world: &world,
++                block: &Block::TRIPWIRE,
++                state_id,
++                position: &position,
++            });
++            let after = TripwireProperties::from_state_id(world.get_block_state_id(&position));
++            assert_eq!(after.attached, attached, "setup changed the wire type");
++            assert_eq!(
++                after.powered, expected_power,
++                "wire power with attached={attached} and entity feet at +{feet_y}"
++            );
+         }
+     }
+ }
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 9d43a3a1..cc043358 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -2530,7 +2530,14 @@ impl Player {
+             return;
+         }
+ 
+-        if Block::from_state_id(state.id).hardness <= 0.0 {
++        let block = Block::from_state_id(state.id);
++        // ShearsItem.mineBlock charges by its Tool component even at zero hardness, except fire.
++        let skip_damage = if tool.get_item() == &pumpkin_data::item::Item::SHEARS {
++            block.has_tag(&tag::Block::MINECRAFT_FIRE)
++        } else {
++            block.hardness <= 0.0
++        };
++        if skip_damage {
+             return;
+         }
+ 
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 2248d663..e5571ab8 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -10,7 +10,7 @@ use crate::world::redstone::moving_blocks::MovingBlocks;
+ use crossbeam::channel::Receiver;
+ use dashmap::DashMap;
+ use pumpkin_data::chunk::Biome;
+-use pumpkin_data::item::{BedrockItem, BedrockItemVersion};
++use pumpkin_data::item::{BedrockItem, BedrockItemVersion, Item};
+ use pumpkin_data::packet::CURRENT_MC_VERSION;
+ use pumpkin_data::poi_type::PoiType;
+ use pumpkin_protocol::bedrock::client::item_registry::{CItemRegistry, ItemData};
+@@ -5381,10 +5381,10 @@ impl World {
+         broken_block_state: &'static BlockState,
+         cause: Option<&Arc<Player>>,
+         breaker: Option<&dyn EntityBase>,
+-        mining: bool,
++        mining_tool: Option<&ItemStack>,
+     ) -> Option<&'static BlockState> {
+         // Both tool and projectile shattering must wait for the break veto.
+-        let broken_block_state =
++        let mut broken_block_state =
+             crate::block::blocks::decorated_pot::DecoratedPotBlock::will_destroy(
+                 self,
+                 position,
+@@ -5393,7 +5393,23 @@ impl World {
+                 breaker,
+             )?;
+         // Block.playerWillDestroy runs after the break veto and before removal.
+-        if let Some(player) = cause.filter(|_| mining) {
++        if let (Some(player), Some(tool)) = (cause, mining_tool) {
++            if broken_block_state.id.to_block() == &Block::TRIPWIRE
++                && tool.get_item() == &Item::SHEARS
++            {
++                broken_block_state =
++                    crate::block::blocks::redstone::tripwire::TripwireBlock::disarm_before_break(
++                        self,
++                        position,
++                        broken_block_state,
++                        player,
++                    )?;
++                if self.get_block_state_id(position) != broken_block_state.id
++                    || !Arc::ptr_eq(&player.world(), self)
++                {
++                    return None;
++                }
++            }
+             self.emit_game_event_with_context(
+                 pumpkin_data::game_event::GameEvent::BlockDestroy.name(),
+                 position.to_centered_f64(),
+@@ -5430,13 +5446,7 @@ impl World {
+         let state_id = broken_block_state.id;
+         let (experience, heart) =
+             self.fire_block_break_event(position, broken_block, state_id, cause, &mut flags)?;
+-        let state = self.will_destroy(
+-            position,
+-            broken_block_state,
+-            cause,
+-            breaker,
+-            mining_tool.is_some(),
+-        )?;
++        let state = self.will_destroy(position, broken_block_state, cause, breaker, mining_tool)?;
+         let infested = broken_block.id.host_by_infested().is_some();
+         let tool = mining_tool
+             .cloned()

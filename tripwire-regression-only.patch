@@ -1,0 +1,146 @@
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+index d9748140..6c962213 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+@@ -212,3 +212,141 @@ impl TripwireBlock {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        entity::{ai::test_support as ai_test, r#type::from_type},
++        test_support::TestServer,
++    };
++    use pumpkin_data::{
++        dimension::Dimension, entity::EntityType, item::Item, item_stack::ItemStack,
++    };
++    use pumpkin_inventory::Inventory as _;
++    use pumpkin_util::GameMode;
++    use pumpkin_world::chunk::ChunkData;
++    use uuid::Uuid;
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_shears_wear() -> Result<(), Box<dyn std::error::Error>> {
++        for (mode, expected) in [(GameMode::Survival, 1), (GameMode::Creative, 0)] {
++            assert_eq!(
++                tripwire_shears_break(mode).await?.0,
++                expected,
++                "shears wear in {mode:?}"
++            );
++        }
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_shears_disarm_precedes_removal() -> Result<(), Box<dyn std::error::Error>> {
++        let (_, gone, powered) = tripwire_shears_break(GameMode::Survival).await?;
++        assert!(gone, "cut wire should be removed");
++        assert!(!powered, "cut wire should not pulse hooks");
++        Ok(())
++    }
++
++    async fn tripwire_shears_break(
++        mode: GameMode,
++    ) -> Result<(i32, bool, bool), Box<dyn std::error::Error>> {
++        let directory = tempfile::tempdir()?;
++        let server = ai_test::server(&directory).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, _client) = ai_test::java_sound_recipient(&server, &world, "WireMiner")?;
++        player
++            .permission_lvl
++            .store(pumpkin_util::permission::PermissionLvl::Four);
++        let site = BlockPos::new(8, 64, 8);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        let east = site.offset(BlockDirection::East.to_offset());
++        let west = site.offset(BlockDirection::West.to_offset());
++        for (side, facing) in [
++            (BlockDirection::East, HorizontalFacing::West),
++            (BlockDirection::West, HorizontalFacing::East),
++        ] {
++            world.set_block_state(
++                &site.offset_dir(side.to_offset(), 2),
++                Block::STONE.default_state.id,
++                BlockFlags::NOTIFY_ALL,
++            );
++            let mut hook = TripwireHookProperties::default(&Block::TRIPWIRE_HOOK);
++            hook.facing = facing;
++            world.set_block_state(
++                &site.offset(side.to_offset()),
++                hook.to_state_id(&Block::TRIPWIRE_HOOK),
++                BlockFlags::NOTIFY_ALL,
++            );
++        }
++        let mut wire = TripwireProperties::default(&Block::TRIPWIRE);
++        wire.east = true;
++        wire.west = true;
++        player.gamemode.store(mode);
++        player
++            .inventory()
++            .set_stack(0, ItemStack::new(1, &Item::SHEARS));
++        world.set_block_state(
++            &site,
++            wire.to_state_id(&Block::TRIPWIRE),
++            BlockFlags::NOTIFY_ALL,
++        );
++        let hooks = || {
++            [west, east]
++                .map(|p| TripwireHookProperties::from_state_id(world.get_block_state_id(&p)))
++        };
++        assert!(
++            hooks().iter().all(|hook| hook.attached && !hook.powered),
++            "expected live but unpowered fixture"
++        );
++        assert!(player.break_block(&world, &site));
++        Ok((
++            player.inventory().held_item().get_damage(),
++            world.get_block(&site) == &Block::AIR,
++            hooks().iter().any(|hook| hook.powered),
++        ))
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_recheck_uses_current_shape() {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let site = BlockPos::new(4, 64, 5);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        let cases = [
++            (true, 0.4, false),
++            (true, 0.1, true),
++            (false, 0.4, true),
++            (false, 0.6, false),
++        ];
++        for (i, (attached, feet_y, expected_power)) in cases.into_iter().enumerate() {
++            let position = BlockPos::new(4 + (i as i32) * 3, 64, 5);
++            let mut props = TripwireProperties::default(&Block::TRIPWIRE);
++            props.attached = attached;
++            props.powered = true;
++            let state_id = props.to_state_id(&Block::TRIPWIRE);
++            world.set_block_state(&position, state_id, BlockFlags::empty());
++            let feet = position.to_f64() + Vector3::new(0.5, feet_y, 0.5);
++            let stand = from_type(&EntityType::ARMOR_STAND, feet, &world, Uuid::new_v4());
++            assert!(world.add_entity_silent(stand));
++            TripwireBlock.on_scheduled_tick(OnScheduledTickArgs {
++                world: &world,
++                block: &Block::TRIPWIRE,
++                state_id,
++                position: &position,
++            });
++            let after = TripwireProperties::from_state_id(world.get_block_state_id(&position));
++            assert_eq!(after.attached, attached, "setup changed the wire type");
++            assert_eq!(
++                after.powered, expected_power,
++                "wire power with attached={attached} and entity feet at +{feet_y}"
++            );
++        }
++    }
++}
