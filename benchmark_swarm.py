@@ -79,11 +79,13 @@ def run_bots(spec, directory, fixture, swarm, host_cpus, bots, duration, rate):
     finally:
         server.close()
     summary = json.loads((directory / 'swarm.log').read_text().splitlines()[-1])
-    first_at = summary['all_loaded_ms'] / 1e3
-    valid = summary['joined'] == bots and summary['closed'] == 0 and not summary['kicked'] and not summary['died']
-    steady = [value for at, value in ticks if at >= first_at + 5]
-    late_start = max(first_at + 5, duration - 15)
-    cpu = [(at, time_used) for at, _, time_used in rss if at >= late_start]
+    complete_view_ms = summary.get('all_loaded_ms')
+    first_at = complete_view_ms / 1e3 if complete_view_ms is not None else None
+    valid = (summary['joined'] == bots and first_at is not None and summary['closed'] == 0
+             and not summary['kicked'] and not summary['died'])
+    steady = [value for at, value in ticks if first_at is not None and at >= first_at + 5]
+    late_start = max(first_at + 5, duration - 15) if first_at is not None else None
+    cpu = [(at, time_used) for at, _, time_used in rss if late_start is not None and at >= late_start]
     cpu_pct = 100*(cpu[-1][1] - cpu[0][1])/(cpu[-1][0] - cpu[0][0]) if len(cpu) > 1 else None
     return dict(ready_s=boot_s, bots=summary['bots'], joined=summary['joined'],
                 closed=summary['closed'], died=summary['died'], kicked=summary['kicked'],
