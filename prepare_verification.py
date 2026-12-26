@@ -133,6 +133,7 @@ def main():
     ap.add_argument('output', type=Path)
     ap.add_argument('--base', type=Path, required=True)
     ap.add_argument('--candidate', type=Path, required=True)
+    ap.add_argument('--pregen-only', action='store_true', help='Skip the client toolchain and swarm')
     args = ap.parse_args()
     base, candidate = args.base.resolve(strict=True), args.candidate.resolve(strict=True)
     if base.samefile(candidate):
@@ -141,21 +142,24 @@ def main():
     root.mkdir(parents=True)
     check_current_inputs()
     for repo, tag, filename, digest in INPUTS:
+        if args.pregen_only and repo == 'ellipog/calx':
+            continue
         fetch(RELEASE.format(repo=repo, tag=tag, filename=filename), root / filename, digest)
     stock = root / INPUTS[0][2]
     stock.chmod(0o755)
     loader = copy_glibc(root)
     subprocess.run([*loader, '--list', str(stock)], check=True)
     unpack(root / INPUTS[1][2], root)
-    unpack(root / INPUTS[2][2], root)
-    unpack(root / INPUTS[3][2], root / 'calx')
-    build_swarm(root)
+    if not args.pregen_only:
+        unpack(root / INPUTS[2][2], root)
+        unpack(root / INPUTS[3][2], root / 'calx')
+        build_swarm(root)
     plugin = str(root / 'chunkloader.wasm')
     specs = {
         'calcite': {'engine': 'calcite', 'argv': [str(root / 'calcite' / 'calcite'), '--nogui']},
         'stock-pumpkin': {'engine': 'pumpkin', 'argv': [*loader, str(stock)], 'plugin': plugin},
         'upstream-base': {'engine': 'pumpkin', 'argv': [str(base)], 'plugin': plugin},
-        'deepslate': {'engine': 'pumpkin', 'argv': [str(candidate)], 'plugin': plugin},
+        'candidate-palette': {'engine': 'pumpkin', 'argv': [str(candidate)], 'plugin': plugin},
     }
     (root / 'builds.json').write_text(json.dumps(specs, indent=2) + '\n')
 
