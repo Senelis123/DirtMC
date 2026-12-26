@@ -3,6 +3,8 @@ use super::*;
 use crate::block::BlockPlaceContext;
 use crate::item::registry::{should_defer_use_on_stat, should_try_block_placement};
 use pumpkin_data::block_properties::BlockProperties;
+use pumpkin_data::data_component::DataComponent;
+use pumpkin_data::data_component_impl::BlockTransformerImpl;
 use pumpkin_inventory::Inventory;
 
 impl JavaClient {
@@ -186,6 +188,22 @@ impl JavaClient {
         if item.is_empty() {
             // TODO item cool down
             // If the hand is empty we stop here
+            return Ok(());
+        }
+
+        // Holding an offhand blocking item defers the main-hand block transform unless sneaking.
+        // Leave block interactions above, and the later offhand use packet, untouched.
+        if matches!(hand, Hand::Right)
+            && !sneaking
+            && !off_hand_item_empty
+            && item
+                .get_data_component::<BlockTransformerImpl>()
+                .and_then(BlockTransformerImpl::get_transformer)
+                .is_some()
+            && inventory
+                .off_hand_item()
+                .has_data_component(DataComponent::BlocksAttacks)
+        {
             return Ok(());
         }
 
@@ -656,6 +674,72 @@ mod tests {
             is_against_world_border: false,
             sequence: VarInt(1),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn farmland_tools_follow_vanilla_offhand_priority()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = TestServer::new();
+        let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "FarmTools")?;
+        let pos = BlockPos::new(8, 64, 8);
+        world
+            .level
+            .loaded_chunks
+            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
+        world.set_block_state(
+            &pos.down(),
+            Block::STONE.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        player.set_client_loaded(true);
+        player.permission_lvl.store(PermissionLvl::Four);
+        let _ = player.set_gamemode(GameMode::Survival);
+        assert_eq!(player.gamemode.load(), GameMode::Survival);
+        player.teleport(Vector3::new(8.5, 64.0, 10.5), None, None, player.world());
+        let client = player.client.java().ok_or("missing Java client")?;
+        let inventory = player.inventory();
+        let mut packet = use_on_top(pos);
+        let transforms = [
+            (&Item::IRON_HOE, &Block::DIRT, &Block::FARMLAND),
+            (&Item::IRON_AXE, &Block::OAK_LOG, &Block::STRIPPED_OAK_LOG),
+            (
+                &Item::IRON_AXE,
+                &Block::WAXED_COPPER_BLOCK,
+                &Block::COPPER_BLOCK,
+            ),
+            (
+                &Item::IRON_AXE,
+                &Block::EXPOSED_COPPER,
+                &Block::COPPER_BLOCK,
+            ),
+            (&Item::IRON_SHOVEL, &Block::GRASS_BLOCK, &Block::DIRT_PATH),
+        ];
+        for (tool, before, transformed) in transforms {
+            for (sneaking, offhand, expected) in [
+                (false, &Item::SHIELD, before),
+                (true, &Item::SHIELD, transformed),
+                (false, &Item::STICK, transformed),
+            ] {
+                world.set_block_state(&pos, before.default_state.id, BlockFlags::NOTIFY_ALL);
+                player.get_entity().set_sneaking(sneaking);
+                inventory.set_stack_in_hand(Hand::Right, ItemStack::new(1, tool));
+                inventory.set_stack_in_hand(Hand::Left, ItemStack::new(1, offhand));
+                client.handle_use_item_on(&player, &packet, &server)?;
+                assert_eq!(world.get_block(&pos), expected);
+                assert_eq!(
+                    inventory.get_stack_in_hand(Hand::Right).get_damage(),
+                    i32::from(expected != before)
+                );
+            }
+        }
+        world.set_block_state(&pos, Block::DIRT.default_state.id, BlockFlags::NOTIFY_ALL);
+        inventory.set_stack_in_hand(Hand::Right, ItemStack::new(1, &Item::SHIELD));
+        inventory.set_stack_in_hand(Hand::Left, ItemStack::new(1, &Item::IRON_HOE));
+        packet.hand = VarInt(1);
+        client.handle_use_item_on(&player, &packet, &server)?;
+        assert_eq!(world.get_block(&pos), &Block::FARMLAND);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
