@@ -1,0 +1,113 @@
+diff --git a/crates/pumpkin-core/src/entity/decoration/cushion.rs b/crates/pumpkin-core/src/entity/decoration/cushion.rs
+index 8868f107..8699e564 100644
+--- a/crates/pumpkin-core/src/entity/decoration/cushion.rs
++++ b/crates/pumpkin-core/src/entity/decoration/cushion.rs
+@@ -475,3 +475,108 @@ mod tests {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod cushion_sound_parity {
++    use super::*;
++    use crate::entity::ai::test_support;
++    use pumpkin_data::{dimension::Dimension, entity::EntityType, packet::CURRENT_MC_VERSION};
++    use pumpkin_protocol::{
++        MultiVersionJavaPacket,
++        java::{
++            client::play::{CKeepAlive, CSoundEffect},
++            packet_decoder::TCPNetworkDecoder,
++        },
++        ser::NetworkReadExt,
++    };
++    use pumpkin_world::chunk::ChunkData;
++    use tokio::io::{BufReader, DuplexStream};
++
++    type GetUpSound = (i32, (i32, i32, i32), (f32, f32));
++
++    async fn read_get_up_sounds(
++        listener: &Player,
++        decoder: &mut TCPNetworkDecoder<BufReader<DuplexStream>>,
++        marker: i64,
++    ) -> Result<Vec<GetUpSound>, Box<dyn std::error::Error>> {
++        let client = listener.client.java().ok_or("expected Java listener")?;
++        assert!(client.try_send_packet(&CKeepAlive::new(marker)));
++        let packets =
++            test_support::read_java_packets_through_marker(decoder, CURRENT_MC_VERSION, marker)
++                .await?;
++        let mut heard = Vec::new();
++        for packet in packets
++            .iter()
++            .filter(|p| p.id == CSoundEffect::to_id(CURRENT_MC_VERSION))
++        {
++            let mut data = packet.payload.as_ref();
++            if data.get_var_int()?.0 != (Sound::EntityCushionGetUp as i32) + 1 {
++                continue;
++            }
++            heard.push((
++                data.get_var_int()?.0,
++                (data.get_i32_be()?, data.get_i32_be()?, data.get_i32_be()?),
++                (data.get_f32_be()?, data.get_f32_be()?),
++            ));
++        }
++        Ok(heard)
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn cushion_get_up_only_on_live_audible_dismount() -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let site = BlockPos::new(8, 64, 8);
++        let chunk = site.chunk_position();
++        world
++            .level
++            .loaded_chunks
++            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        test_support::load_entities(&world, chunk);
++        let pos = site.to_centered_f64();
++        let cushion = Arc::new(CushionEntity::new(
++            Entity::new(world.clone(), pos, &EntityType::CUSHION),
++            0,
++        ));
++        assert!(world.spawn_entity(cushion.clone()));
++        let (listener, peer) = test_support::java_sound_recipient(&server, &world, "CushionListener")?;
++        listener.get_entity().set_pos(pos);
++        let mut decoder = TCPNetworkDecoder::new(BufReader::new(peer));
++        let (first, _first_peer) = test_support::java_sound_recipient(&server, &world, "CushionRiderOne")?;
++        let (second, _second_peer) = test_support::java_sound_recipient(&server, &world, "CushionRiderTwo")?;
++        let (third, _third_peer) = test_support::java_sound_recipient(&server, &world, "CushionRider3")?;
++
++        let entity = cushion.get_entity();
++        assert!(entity.add_passenger_forced(cushion.clone(), first.clone()));
++        assert!(read_get_up_sounds(&listener, &mut decoder, 1).await?.is_empty());
++        assert!(entity.remove_passenger(first.entity_id()));
++        assert!(first.get_entity().get_vehicle().is_none());
++        assert_eq!(
++            read_get_up_sounds(&listener, &mut decoder, 2).await?,
++            vec![(
++                SoundCategory::Neutral as i32,
++                ((pos.x * 8.0) as i32, (pos.y * 8.0) as i32, (pos.z * 8.0) as i32),
++                (1.0, 1.0),
++            )],
++            "expected exactly one neutral cushion get-up sound from the live audible dismount"
++        );
++        assert!(!entity.remove_passenger(first.entity_id()));
++        assert!(read_get_up_sounds(&listener, &mut decoder, 3).await?.is_empty());
++
++        entity.set_silent(true);
++        assert!(entity.add_passenger_forced(cushion.clone(), second.clone()));
++        assert!(entity.remove_passenger(second.entity_id()));
++        assert!(second.get_entity().get_vehicle().is_none());
++        assert!(read_get_up_sounds(&listener, &mut decoder, 4).await?.is_empty());
++
++        entity.set_silent(false);
++        assert!(entity.add_passenger_forced(cushion.clone(), third.clone()));
++        entity.remove();
++        assert!(third.get_entity().get_vehicle().is_none());
++        assert!(entity.is_removed());
++        assert!(read_get_up_sounds(&listener, &mut decoder, 5).await?.is_empty());
++        world.level.shutdown().await;
++        Ok(())
++    }
++}
