@@ -1,0 +1,106 @@
+diff --git a/crates/pumpkin-world/src/generation/noise/router/density_function/beardifier.rs b/crates/pumpkin-world/src/generation/noise/router/density_function/beardifier.rs
+index f48ef1f0..59e339ce 100644
+--- a/crates/pumpkin-world/src/generation/noise/router/density_function/beardifier.rs
++++ b/crates/pumpkin-world/src/generation/noise/router/density_function/beardifier.rs
+@@ -12,6 +12,53 @@ pub const BEARD_KERNEL_RADIUS: i32 = 12;
+ pub const BEARD_KERNEL_SIZE: i32 = 24;
+ 
+ static BEARD_KERNEL: OnceLock<[f32; 13824]> = OnceLock::new();
++// The X and Z factors use only squared distances. Keep their absolute magnitudes
++// without interchanging axes, and preserve the old asymmetric range at lookup.
++const SAME_GROUND_XZ_SIZE: usize = BEARD_KERNEL_RADIUS as usize + 1;
++const SAME_GROUND_ENTRIES: usize =
++    SAME_GROUND_XZ_SIZE * SAME_GROUND_XZ_SIZE * BEARD_KERNEL_SIZE as usize;
++static SAME_GROUND_KERNEL: OnceLock<[f32; SAME_GROUND_ENTRIES]> = OnceLock::new();
++
++#[inline]
++const fn same_ground_index(abs_x: usize, yi: usize, abs_z: usize) -> usize {
++    (abs_z * SAME_GROUND_XZ_SIZE + abs_x) * BEARD_KERNEL_SIZE as usize + yi
++}
++
++fn same_ground_kernel() -> &'static [f32; SAME_GROUND_ENTRIES] {
++    SAME_GROUND_KERNEL.get_or_init(|| {
++        let mut kernel = [0.0; SAME_GROUND_ENTRIES];
++        for abs_z in 0..SAME_GROUND_XZ_SIZE {
++            for abs_x in 0..SAME_GROUND_XZ_SIZE {
++                for yi in 0..BEARD_KERNEL_SIZE as usize {
++                    let dy = yi as i32 - BEARD_KERNEL_RADIUS;
++                    // Negative absolute magnitudes include the valid -12 boundary.
++                    let dx = -(abs_x as i32);
++                    let dz = -(abs_z as i32);
++                    let kernel_weight = compute_beard_contribution_kernel(dx, dy, dz) as f32;
++                    kernel[same_ground_index(abs_x, yi, abs_z)] =
++                        scaled_ground_height(dx, dy, dz) * kernel_weight;
++                }
++            }
++        }
++        kernel
++    })
++}
++
++#[inline]
++fn get_same_ground_beard(dx: i32, dy: i32, dz: i32) -> f32 {
++    let xi = dx + BEARD_KERNEL_RADIUS;
++    let yi = dy + BEARD_KERNEL_RADIUS;
++    let zi = dz + BEARD_KERNEL_RADIUS;
++    if is_in_kernel_range(xi) && is_in_kernel_range(yi) && is_in_kernel_range(zi) {
++        same_ground_kernel()[same_ground_index(
++            dx.unsigned_abs() as usize,
++            yi as usize,
++            dz.unsigned_abs() as usize,
++        )]
++    } else {
++        0.0
++    }
++}
+ 
+ #[expect(clippy::large_stack_arrays)]
+ fn get_beard_kernel() -> &'static [f32; 13824] {
+@@ -59,19 +106,21 @@ fn get_beard_contribution(dx: i32, dy: i32, dz: i32, y_to_ground: i32) -> f32 {
+     let zi = dz + BEARD_KERNEL_RADIUS;
+ 
+     if is_in_kernel_range(xi) && is_in_kernel_range(yi) && is_in_kernel_range(zi) {
+-        let dy_with_offset = y_to_ground as f32 + 0.5;
+-        let distance_sqr =
+-            (dx as f32) * (dx as f32) + dy_with_offset * dy_with_offset + (dz as f32) * (dz as f32);
+-        let value = -dy_with_offset
+-            * (pumpkin_util::math::fast_inv_sqrt((distance_sqr / 2.0) as f64) as f32)
+-            / 2.0;
+         let kernel = get_beard_kernel();
+-        value * kernel[(zi * 24 * 24 + xi * 24 + yi) as usize]
++        scaled_ground_height(dx, y_to_ground, dz) * kernel[(zi * 24 * 24 + xi * 24 + yi) as usize]
+     } else {
+         0.0
+     }
+ }
+ 
++#[inline]
++fn scaled_ground_height(dx: i32, y_to_ground: i32, dz: i32) -> f32 {
++    let dy_with_offset = y_to_ground as f32 + 0.5;
++    let distance_sqr =
++        (dx as f32) * (dx as f32) + dy_with_offset * dy_with_offset + (dz as f32) * (dz as f32);
++    -dy_with_offset * (pumpkin_util::math::fast_inv_sqrt((distance_sqr / 2.0) as f64) as f32) / 2.0
++}
++
+ const fn is_in_kernel_range(xi: i32) -> bool {
+     xi >= 0 && xi < BEARD_KERNEL_SIZE
+ }
+@@ -158,7 +207,8 @@ impl Beardifier {
+                 TerrainAdaptation::Bury => {
+                     get_bury_contribution(dx as f32, dy as f32 / 2.0, dz as f32)
+                 }
+-                TerrainAdaptation::BeardThin | TerrainAdaptation::BeardBox => {
++                TerrainAdaptation::BeardThin => get_same_ground_beard(dx, dy, dz) * 0.8,
++                TerrainAdaptation::BeardBox => {
+                     get_beard_contribution(dx, dy, dz, dy_to_ground) * 0.8
+                 }
+                 TerrainAdaptation::Encapsulate => {
+@@ -173,7 +223,7 @@ impl Beardifier {
+             let j_dy = block_y - junction.ground_y;
+             let j_dz = block_z - junction.z;
+ 
+-            noise_value += get_beard_contribution(j_dx, j_dy, j_dz, j_dy) * 0.4;
++            noise_value += get_same_ground_beard(j_dx, j_dy, j_dz) * 0.4;
+         }
+ 
+         noise_value
