@@ -1,0 +1,76 @@
+diff --git a/crates/pumpkin-core/src/block/entities/beacon.rs b/crates/pumpkin-core/src/block/entities/beacon.rs
+index 4197facc..59820583 100644
+--- a/crates/pumpkin-core/src/block/entities/beacon.rs
++++ b/crates/pumpkin-core/src/block/entities/beacon.rs
+@@ -495,6 +495,71 @@ mod tests {
+     use super::*;
+     use crate::test_support::{TestServer, TestWorld};
+ 
++    #[tokio::test]
++    async fn beacon_registered_lifecycle_and_occlusion_match_vanilla()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++
++        let world = TestWorld::new();
++        let pos = BlockPos::new(8, 64, 8);
++        world
++            .level
++            .loaded_chunks
++            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
++        let place = |at, block: &Block| {
++            world.set_block_state(&at, block.default_state.id, BlockFlags::NOTIFY_ALL);
++        };
++        for x in 7..=9 {
++            for z in 7..=9 {
++                place(BlockPos::new(x, 63, z), &Block::IRON_BLOCK);
++            }
++        }
++        place(pos, &Block::BEACON);
++        let first = world.get_block_entity(&pos).ok_or("missing placed beacon")?;
++        let beacon = first
++            .as_any()
++            .downcast_ref::<BeaconBlockEntity>()
++            .ok_or("wrong block entity for beacon")?;
++        place(pos.up(), &Block::BEDROCK);
++        place(BlockPos::new(8, 66, 8), &Block::RED_STAINED_GLASS_PANE);
++        let upper = BlockPos::new(8, 69, 8);
++        place(upper, &Block::TINTED_GLASS);
++        let tick = |age| {
++            world
++                .level_time
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .world_age = age;
++            beacon.tick(&world);
++        };
++        for age in 1..=86 {
++            tick(age);
++        }
++        assert!(beacon.beam_sections().is_empty(), "tinted glass must occlude");
++        place(upper, &Block::BLUE_STAINED_GLASS);
++        for age in 87..=172 {
++            tick(age);
++        }
++        let sections = beacon.beam_sections();
++        assert_eq!(sections.len(), 3, "clear beam must have three sections");
++        assert_eq!(sections[0].height, 2, "bedrock must extend the base section");
++        assert_eq!((sections[1].color, sections[1].height), (0xffb0_2e26, 3));
++        assert_eq!(sections[2].color, 0xff76_3968);
++        place(pos.up(), &Block::STONE);
++        for age in 173..=177 {
++            tick(age);
++        }
++        assert!(beacon.beam_sections().is_empty(), "stone must occlude");
++        place(pos, &Block::AIR);
++        assert!(world.get_live_block_entity(&pos).is_none());
++        assert!(world.get_block_entity(&pos).is_none());
++        place(pos, &Block::BEACON);
++        let next = world.get_block_entity(&pos).ok_or("missing replacement beacon")?;
++        assert!(next.as_any().is::<BeaconBlockEntity>());
++        assert!(!Arc::ptr_eq(&first, &next), "replacement reused old beacon entity");
++        Ok(())
++    }
++
+     #[test]
+     fn beacon_actor_builder() {
+         let pos = BlockPos::new(5, 64, 5);
