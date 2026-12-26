@@ -1,0 +1,317 @@
+diff --git a/crates/pumpkin-core/src/entity/decoration/painting.rs b/crates/pumpkin-core/src/entity/decoration/painting.rs
+index 6adcc17d..cebbc572 100644
+--- a/crates/pumpkin-core/src/entity/decoration/painting.rs
++++ b/crates/pumpkin-core/src/entity/decoration/painting.rs
+@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
+ use crate::entity::player::Player;
+ use crate::entity::{Entity, EntityBase, living::LivingEntity};
+ use crate::plugin::api::events::player::player_teleport::TeleportCause;
+-use crate::world::World;
+-use pumpkin_data::BlockDirection;
++use crate::{server::Server, world::World};
+ use pumpkin_data::damage::DamageType;
++use pumpkin_data::game_rules::{GameRule, GameRuleValue};
+ use pumpkin_data::item::Item;
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_data::painting_variant::PaintingVariant;
+ use pumpkin_data::sound::{Sound, SoundCategory};
++use pumpkin_data::{Block, BlockDirection, BlockState};
+ use pumpkin_nbt::compound::NbtCompound;
+ use pumpkin_protocol::codec::var_int::VarInt;
+ use pumpkin_protocol::java::client::play::Metadata;
+@@ -48,10 +49,13 @@ const fn facing_to_horizontal(direction: BlockDirection) -> u8 {
+     }
+ }
+ 
++const SUPPORT_CHECK_INTERVAL: u32 = 100;
++
+ pub struct PaintingEntity {
+     pub(crate) last_damage: std::sync::OnceLock<super::LastDamage>,
+     pub entity: Entity,
+     variant_id: AtomicU32,
++    ticks_since_support_check: AtomicU32,
+ }
+ 
+ impl PaintingEntity {
+@@ -66,6 +70,7 @@ impl PaintingEntity {
+             last_damage: std::sync::OnceLock::new(),
+             entity,
+             variant_id: AtomicU32::new(variant.id()),
++            ticks_since_support_check: AtomicU32::new(0),
+         }
+     }
+ 
+@@ -119,45 +124,79 @@ impl PaintingEntity {
+         super::hanging_block(position, self.facing(), variant.width(), variant.height())
+     }
+ 
+-    /// Checks if a painting of the specified variant fits on the wall at `location` facing `face`.
+-    /// The wall blocks behind the painting must be solid, and the blocks in front must not be solid.
++    fn backing_positions(
++        location: BlockPos,
++        face: BlockDirection,
++        width: u32,
++        height: u32,
++    ) -> impl Iterator<Item = BlockPos> {
++        let side = face.rotate_counter_clockwise().to_offset();
++        let start_x = -((width as i32 - 1) / 2);
++        let start_y = -((height as i32 - 1) / 2);
++        (0..width as i32).flat_map(move |x| {
++            (0..height as i32).map(move |y| {
++                location.offset(Vector3::new(
++                    side.x * (x + start_x),
++                    y + start_y,
++                    side.z * (x + start_x),
++                ))
++            })
++        })
++    }
++
++    fn valid_backing(state: &BlockState) -> bool {
++        let block = Block::from_state_id(state.id);
++        state.is_solid() || block == &Block::REPEATER || block == &Block::COMPARATOR
++    }
++
++    /// Checks whether the specified variant has suitable backing and space on the wall.
+     #[must_use]
+     pub fn painting_fits(
+-        world: &crate::world::World,
++        world: &World,
+         location: BlockPos,
+         face: BlockDirection,
+         variant: PaintingVariant,
+     ) -> bool {
+-        let width = variant.width();
+-        let height = variant.height();
+-        let face_ccw = face.rotate_counter_clockwise();
+-        let ccw_offset = face_ccw.to_offset();
+-        let face_offset = face.to_offset();
+-
+-        let k = -((width as i32 - 1) / 2);
+-        let l = -((height as i32 - 1) / 2);
+-
+-        for x_idx in 0..width {
+-            for y_idx in 0..height {
+-                let wall_pos = BlockPos(Vector3::new(
+-                    location.0.x + ccw_offset.x * (x_idx as i32 + k),
+-                    location.0.y + (y_idx as i32 + l),
+-                    location.0.z + ccw_offset.z * (x_idx as i32 + k),
+-                ));
+-                let front_pos = wall_pos.offset(face_offset);
+-
+-                let wall_state = world.get_block_state(&wall_pos);
+-                if !wall_state.is_solid() {
+-                    return false;
+-                }
+-
+-                let front_state = world.get_block_state(&front_pos);
+-                if front_state.is_solid() {
+-                    return false;
+-                }
++        Self::backing_positions(location, face, variant.width(), variant.height()).all(|wall| {
++            Self::valid_backing(world.get_block_state(&wall))
++                && !world
++                    .get_block_state(&wall.offset(face.to_offset()))
++                    .is_solid()
++        })
++    }
++
++    fn has_loaded_backing(&self, world: &World) -> Option<bool> {
++        let raw_id = self.variant_id.load(Ordering::Relaxed);
++        // Do not discard a custom-variant painting using the fallback Alban dimensions.
++        let variant = PaintingVariant::all().get(raw_id as usize)?;
++        let face = self.facing();
++        if !face.is_horizontal() {
++            return None;
++        }
++        if let Some(server) = self.entity.get_server()
++            && let Some(id) = server
++                .datapack_manager
++                .get_dynamic_registry_entry_id("minecraft:painting_variant", raw_id)
++            && id != variant.asset_id()
++        {
++            return None;
++        }
++        let hanging = super::hanging_block(
++            self.entity.pos.load(),
++            face,
++            variant.width(),
++            variant.height(),
++        );
++        let wall = hanging.offset(face.opposite().to_offset());
++        let mut supported = true;
++        for pos in Self::backing_positions(wall, face, variant.width(), variant.height()) {
++            if !world.is_in_build_limit(pos) {
++                supported = false;
++            } else {
++                supported &= Self::valid_backing(world.get_block_state_if_loaded(&pos)?);
+             }
+         }
+-        true
++        Some(supported)
+     }
+ 
+     /// Chooses a placeable painting variant that fits the wall at `location` facing `face`.
+@@ -194,6 +233,12 @@ impl PaintingEntity {
+     fn drop_painting(&self, caused_by: Option<&dyn EntityBase>) {
+         let entity = &self.entity;
+         let world = entity.world.load();
++        if !matches!(
++            world.get_game_rule(&GameRule::EntityDrops),
++            GameRuleValue::Bool(true)
++        ) {
++            return;
++        }
+         world.play_sound(
+             Sound::EntityPaintingBreak,
+             SoundCategory::Blocks,
+@@ -257,6 +302,23 @@ impl EntityBase for PaintingEntity {
+         &self.entity
+     }
+ 
++    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
++        self.entity.tick(caller, server);
++        if self.entity.is_removed()
++            || self
++                .ticks_since_support_check
++                .fetch_add(1, Ordering::Relaxed)
++                < SUPPORT_CHECK_INTERVAL
++        {
++            return;
++        }
++        self.ticks_since_support_check.store(0, Ordering::Relaxed);
++        let world = self.entity.world.load();
++        if self.has_loaded_backing(&world) == Some(false) && world.discard_entity(self) {
++            self.drop_painting(None);
++        }
++    }
++
+     /// Vanilla `HangingEntity.trackingPosition`: the block it hangs in.
+     fn tracking_position(&self) -> Vector3<f64> {
+         self.hanging_block(self.entity.pos.load()).0.to_f64()
+@@ -434,3 +496,125 @@ mod tests {
+         assert_eq!(PaintingVariant::Kebab.asset_id(), "minecraft:kebab");
+     }
+ }
++
++#[cfg(test)]
++mod support_parity {
++    use super::*;
++    use crate::entity::{ai::test_support, item::ItemEntity};
++    use crate::test_support::TestServer;
++    use pumpkin_data::{
++        dimension::Dimension,
++        entity::EntityType,
++        game_rules::{GameRule, GameRuleValue},
++    };
++    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn periodic_painting_wall_support_matches_vanilla() {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let anchor = BlockPos::new(6, 64, 6);
++        let edge = anchor.offset(BlockDirection::West.to_offset());
++        let chunk = anchor.chunk_position();
++        world
++            .level
++            .loaded_chunks
++            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        test_support::load_entities(&world, chunk);
++        let set_block = |pos, block: &'static pumpkin_data::Block| {
++            world.set_block_state(
++                &pos,
++                block.default_state.id,
++                BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
++            );
++        };
++        let make = |pos, variant: PaintingVariant| {
++            let facing = BlockDirection::North;
++            let entity = Entity::new(
++                world.clone(),
++                PaintingEntity::calculate_center_pos(
++                    pos,
++                    facing,
++                    variant.width(),
++                    variant.height(),
++                ),
++                &EntityType::PAINTING,
++            );
++            entity
++                .data
++                .store(i32::from(facing.to_index()), Ordering::Relaxed);
++            let paint = Arc::new(PaintingEntity::new_with_variant(entity, variant));
++            assert!(world.spawn_entity(paint.clone()));
++            paint
++        };
++        let tick = |p: &PaintingEntity, count| {
++            for _ in 0..count {
++                p.tick(p, &server);
++            }
++        };
++        let drops = || {
++            world
++                .entities
++                .load()
++                .iter()
++                .filter(|entity| {
++                    entity
++                        .cast_any()
++                        .downcast_ref::<ItemEntity>()
++                        .is_some_and(|item| {
++                            item.get_item_stack().lock().unwrap().item.id == Item::PAINTING.id
++                        })
++                })
++                .count()
++        };
++
++        assert!(world.set_game_rule(&GameRule::EntityDrops, GameRuleValue::Bool(true)));
++        set_block(anchor, &pumpkin_data::Block::STONE);
++        set_block(edge, &pumpkin_data::Block::STONE);
++        let wide = make(anchor, PaintingVariant::Pool);
++        tick(&wide, 101);
++        assert!(!wide.entity.is_removed());
++        set_block(edge, &pumpkin_data::Block::AIR);
++        tick(&wide, 100);
++        assert!(
++            !wide.entity.is_removed(),
++            "paintings must wait for their own periodic support tick"
++        );
++        tick(&wide, 1);
++        assert!(
++            wide.entity.is_removed(),
++            "missing side backing removes the painting on the 101st tick"
++        );
++        assert_eq!(drops(), 1);
++        tick(&wide, 101);
++        assert_eq!(drops(), 1);
++
++        assert!(world.set_game_rule(&GameRule::EntityDrops, GameRuleValue::Bool(false)));
++        let diode = BlockPos::new(11, 64, 11);
++        set_block(
++            diode.offset(BlockDirection::Down.to_offset()),
++            &pumpkin_data::Block::STONE,
++        );
++        set_block(diode, &pumpkin_data::Block::REPEATER);
++        assert!(PaintingEntity::painting_fits(
++            &world,
++            diode,
++            BlockDirection::North,
++            PaintingVariant::Kebab
++        ));
++        let small = make(diode, PaintingVariant::Kebab);
++        tick(&small, 101);
++        assert!(
++            !small.entity.is_removed(),
++            "redstone diode is valid painting backing"
++        );
++        set_block(diode, &pumpkin_data::Block::AIR);
++        tick(&small, 101);
++        assert!(small.entity.is_removed());
++        assert_eq!(
++            drops(),
++            1,
++            "disabled entity drops must suppress additional painting items"
++        );
++    }
++}

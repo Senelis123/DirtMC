@@ -1,0 +1,128 @@
+--- a/crates/pumpkin-core/src/entity/decoration/painting.rs
++++ b/crates/pumpkin-core/src/entity/decoration/painting.rs
+@@ -434,3 +434,125 @@
+         assert_eq!(PaintingVariant::Kebab.asset_id(), "minecraft:kebab");
+     }
+ }
++
++#[cfg(test)]
++mod support_parity {
++    use super::*;
++    use crate::entity::{ai::test_support, item::ItemEntity};
++    use crate::test_support::TestServer;
++    use pumpkin_data::{
++        dimension::Dimension,
++        entity::EntityType,
++        game_rules::{GameRule, GameRuleValue},
++    };
++    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn periodic_painting_wall_support_matches_vanilla() {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let anchor = BlockPos::new(6, 64, 6);
++        let edge = anchor.offset(BlockDirection::West.to_offset());
++        let chunk = anchor.chunk_position();
++        world
++            .level
++            .loaded_chunks
++            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        test_support::load_entities(&world, chunk);
++        let set_block = |pos, block: &'static pumpkin_data::Block| {
++            world.set_block_state(
++                &pos,
++                block.default_state.id,
++                BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
++            );
++        };
++        let make = |pos, variant: PaintingVariant| {
++            let facing = BlockDirection::North;
++            let entity = Entity::new(
++                world.clone(),
++                PaintingEntity::calculate_center_pos(
++                    pos,
++                    facing,
++                    variant.width(),
++                    variant.height(),
++                ),
++                &EntityType::PAINTING,
++            );
++            entity
++                .data
++                .store(i32::from(facing.to_index()), Ordering::Relaxed);
++            let paint = Arc::new(PaintingEntity::new_with_variant(entity, variant));
++            assert!(world.spawn_entity(paint.clone()));
++            paint
++        };
++        let tick = |p: &PaintingEntity, count| {
++            for _ in 0..count {
++                p.tick(p, &server);
++            }
++        };
++        let drops = || {
++            world
++                .entities
++                .load()
++                .iter()
++                .filter(|entity| {
++                    entity
++                        .cast_any()
++                        .downcast_ref::<ItemEntity>()
++                        .is_some_and(|item| {
++                            item.get_item_stack().lock().unwrap().item.id == Item::PAINTING.id
++                        })
++                })
++                .count()
++        };
++
++        assert!(world.set_game_rule(&GameRule::EntityDrops, GameRuleValue::Bool(true)));
++        set_block(anchor, &pumpkin_data::Block::STONE);
++        set_block(edge, &pumpkin_data::Block::STONE);
++        let wide = make(anchor, PaintingVariant::Pool);
++        tick(&wide, 101);
++        assert!(!wide.entity.is_removed());
++        set_block(edge, &pumpkin_data::Block::AIR);
++        tick(&wide, 100);
++        assert!(
++            !wide.entity.is_removed(),
++            "paintings must wait for their own periodic support tick"
++        );
++        tick(&wide, 1);
++        assert!(
++            wide.entity.is_removed(),
++            "missing side backing removes the painting on the 101st tick"
++        );
++        assert_eq!(drops(), 1);
++        tick(&wide, 101);
++        assert_eq!(drops(), 1);
++
++        assert!(world.set_game_rule(&GameRule::EntityDrops, GameRuleValue::Bool(false)));
++        let diode = BlockPos::new(11, 64, 11);
++        set_block(
++            diode.offset(BlockDirection::Down.to_offset()),
++            &pumpkin_data::Block::STONE,
++        );
++        set_block(diode, &pumpkin_data::Block::REPEATER);
++        assert!(PaintingEntity::painting_fits(
++            &world,
++            diode,
++            BlockDirection::North,
++            PaintingVariant::Kebab
++        ));
++        let small = make(diode, PaintingVariant::Kebab);
++        tick(&small, 101);
++        assert!(
++            !small.entity.is_removed(),
++            "redstone diode is valid painting backing"
++        );
++        set_block(diode, &pumpkin_data::Block::AIR);
++        tick(&small, 101);
++        assert!(small.entity.is_removed());
++        assert_eq!(
++            drops(),
++            1,
++            "disabled entity drops must suppress additional painting items"
++        );
++    }
++}
