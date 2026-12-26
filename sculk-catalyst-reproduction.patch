@@ -1,0 +1,69 @@
+diff --git a/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs b/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs
+--- a/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs
++++ b/crates/pumpkin-core/src/block/entities/sculk_catalyst.rs
+@@ -55,3 +55,65 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod vanilla_sculk_catalyst_snapshot {
++    use super::*;
++    use crate::entity::{Entity, EntityBase, ai::test_support, mob::zombie::zombie::ZombieEntity};
++    use pumpkin_data::{
++        Block, block_properties::SculkCatalystLikeProperties, dimension::Dimension,
++        entity::EntityType, game_event::GameEvent,
++    };
++    use pumpkin_nbt::tag::NbtTag;
++    use pumpkin_util::math::vector2::Vector2;
++    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++    use std::sync::Arc;
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn closest_sculk_catalyst_absorbs_mob_experience() -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        for x in -1..=1 {
++            for z in -1..=1 {
++                let chunk = Vector2::new(x, z);
++                world.level.loaded_chunks.insert(chunk, ChunkData::empty_sync(x, z));
++                test_support::load_entities(&world, chunk);
++            }
++        }
++        *world.active_chunks.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
++            Arc::new((-1..=1).flat_map(|x| (-1..=1).map(move |z| Vector2::new(x, z))).collect());
++        let near = BlockPos::new(5, 64, 5);
++        let farther = BlockPos::new(10, 64, 5);
++        let out_of_range = BlockPos::new(14, 64, 14);
++        for where_ in [near, farther, out_of_range] {
++            world.set_block_state(&where_, Block::SCULK_CATALYST.default_state.id, BlockFlags::NOTIFY_ALL);
++            assert!(world.get_block_entity(&where_).is_some_and(|be| be.as_any().is::<SculkCatalystBlockEntity>()));
++        }
++        let mob = ZombieEntity::new(Entity::new(
++            world.clone(), BlockPos::new(6, 64, 5).to_centered_f64(), &EntityType::ZOMBIE,
++        ));
++        let expected = mob.get_experience_reward(None);
++        assert!(expected > 0, "selected adult zombie must provide an experience reward");
++        assert!(world.spawn_entity(mob.clone()));
++        // Inject the live event emitted by living death. The Java test uses a full kill;
++        // this Rust test isolates listener routing from death/drop implementation details.
++        mob.get_entity().emit_own_game_event(&*mob, GameEvent::EntityDie);
++        let pulse = |pos| SculkCatalystLikeProperties::from_state_id(world.get_block_state_id(&pos)).bloom;
++        assert!(pulse(near), "closest catalyst must bloom immediately");
++        assert!(!pulse(farther), "second catalyst in range must not bloom");
++        assert!(!pulse(out_of_range), "out-of-range catalyst must remain idle");
++        let charge = |pos| {
++            world.get_block_entity_nbt(&pos).and_then(|nbt| {
++                nbt.get_list("cursors").map(|cursors| cursors.iter().filter_map(|cursor| {
++                    if let NbtTag::Compound(entry) = cursor { entry.get_int("charge") } else { None }
++                }).sum::<i32>())
++            }).unwrap_or_default()
++        };
++        assert_eq!(charge(near), expected as i32, "closest catalyst persists exactly the reward");
++        assert_eq!(charge(farther), 0, "second catalyst must not gain duplicate charge");
++        assert!(world.is_block_tick_scheduled(&near, &Block::SCULK_CATALYST));
++        server.shutdown().await;
++        Ok(())
++    }
++}
