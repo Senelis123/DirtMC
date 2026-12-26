@@ -1,5 +1,5 @@
 diff --git a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
-index d9748140..5be122c6 100644
+index d9748140..8c37c4bf 100644
 --- a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
 +++ b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
 @@ -1,18 +1,19 @@
@@ -120,15 +120,10 @@ index d9748140..5be122c6 100644
      fn update(world: &Arc<World>, pos: &BlockPos, state_id: BlockStateId) {
          for dir in [BlockDirection::South, BlockDirection::West] {
              for i in 1..42 {
-@@ -207,8 +217,144 @@ impl TripwireBlock {
-         if block == &Block::TRIPWIRE_HOOK {
-             let props = TripwireHookProperties::from_state_id(state_id);
-             Some(props.facing) == facing.opposite().to_horizontal_facing()
--        } else {
--            block == &Block::TRIPWIRE
-+        }
-+    }
-+}
+@@ -212,3 +222,141 @@ impl TripwireBlock {
+         }
+     }
+ }
 +
 +#[cfg(test)]
 +mod tests {
@@ -264,9 +259,9 @@ index d9748140..5be122c6 100644
 +                after.powered, expected_power,
 +                "wire power with attached={attached} and entity feet at +{feet_y}"
 +            );
-         }
-     }
- }
++        }
++    }
++}
 diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
 index 9d43a3a1..cc043358 100644
 --- a/crates/pumpkin-core/src/entity/player.rs
