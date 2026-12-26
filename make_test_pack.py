@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Generate a deterministic vanilla 26.4.1 GameTest pack with an open-air fixture."""
+import argparse
+import gzip
+import json
+from pathlib import Path
+import struct
+
+
+def nbt_tag(kind, name, value):
+    key = name.encode('ascii')
+    return bytes([kind]) + struct.pack('>H', len(key)) + key + value
+
+
+def number(value):
+    return struct.pack('>i', value)
+
+
+def nbt_list(kind, *items):
+    return bytes([kind]) + number(len(items)) + b''.join(items)
+
+
+def generate(root):
+    pack = root / 'farmland'
+    test = pack / 'data' / 'dirtmc' / 'test_instance'
+    structure = pack / 'data' / 'dirtmc' / 'structure'
+    test.mkdir(parents=True)
+    structure.mkdir()
+    (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
+        'description': 'DirtMC vanilla farmland oracle', 'min_format': 129, 'max_format': 129,
+    }}) + '\n')
+    air = nbt_tag(8, 'Name', b'\x00\rminecraft:air') + b'\x00'
+    fixture = b''.join((nbt_tag(3, 'DataVersion', number(5141)),
+                        nbt_tag(9, 'size', nbt_list(3, number(15), number(10), number(15))),
+                        nbt_tag(9, 'palette', nbt_list(10, air)),
+                        nbt_tag(9, 'blocks', nbt_list(10)),
+                        nbt_tag(9, 'entities', nbt_list(10)), b'\x00'))
+    (structure / 'field.nbt').write_bytes(gzip.compress(nbt_tag(10, '', fixture), mtime=0))
+    for name in ('watering', 'conversion_displaces', 'tool_shield_priority', 'tilling_constraints',
+                 'scheduled_conversions', 'trample_displaces'):
+        (test / f'{name}.json').write_text(json.dumps({
+            'type': 'minecraft:function', 'environment': 'minecraft:default', 'structure': 'dirtmc:field',
+            'function': 'dirtmc:' + name, 'max_ticks': 20, 'setup_ticks': 5,
+        }) + '\n')
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('output', type=Path)
+    generate(cli.parse_args().output)
