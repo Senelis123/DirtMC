@@ -1,0 +1,650 @@
+diff --git a/crates/pumpkin-core/src/block/blocks/dirt_path.rs b/crates/pumpkin-core/src/block/blocks/dirt_path.rs
+index 6ce568b3..b5d55cce 100644
+--- a/crates/pumpkin-core/src/block/blocks/dirt_path.rs
++++ b/crates/pumpkin-core/src/block/blocks/dirt_path.rs
+@@ -1,6 +1,7 @@
++use super::farmland::convert_to_dirt;
+ use crate::block::{
+     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
+-    OnScheduledTickArgs, PathComputationType,
++    OnScheduledTickArgs, PathComputationType, push_entities_up,
+ };
+ use pumpkin_data::{
+     Block, BlockDirection, BlockState, BlockStateId,
+@@ -10,24 +11,21 @@ use pumpkin_macros::pumpkin_block;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_world::tick::TickPriority;
+ use pumpkin_world::world::BlockAccessor;
+-use pumpkin_world::world::BlockFlags;
+ 
+ #[pumpkin_block("minecraft:dirt_path")]
+ pub struct DirtPathBlock;
+ 
+ impl BlockBehaviour for DirtPathBlock {
+     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
+-        // TODO: push up entities
+-        args.world.set_block_state(
+-            args.position,
+-            Block::DIRT.default_state.id,
+-            BlockFlags::NOTIFY_ALL,
+-        );
++        // Once queued, a path conversion still runs if the cover was removed.
++        convert_to_dirt(args.world, args.position, None);
+     }
+ 
+     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+         if !can_place_at(args.world, args.position) {
+-            return Block::DIRT.default_state.id;
++            let dirt = &Block::DIRT.default_state;
++            push_entities_up(args.world, &args.block.default_state, dirt, args.position);
++            return dirt.id;
+         }
+ 
+         args.block.default_state.id
+diff --git a/crates/pumpkin-core/src/block/blocks/farmland.rs b/crates/pumpkin-core/src/block/blocks/farmland.rs
+index b0baa5bc..ade6dcd5 100644
+--- a/crates/pumpkin-core/src/block/blocks/farmland.rs
++++ b/crates/pumpkin-core/src/block/blocks/farmland.rs
+@@ -2,10 +2,13 @@ use std::sync::Arc;
+ 
+ use crate::block::{
+     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnLandedUponArgs, OnPlaceArgs,
+-    OnScheduledTickArgs, PathComputationType, RandomTickArgs,
++    OnScheduledTickArgs, PathComputationType, RandomTickArgs, push_entities_up,
+ };
++use crate::entity::EntityBase;
+ use crate::world::World;
++use crate::world::game_event::GameEventContext;
+ use pumpkin_data::block_properties::FarmlandLikeProperties;
++use pumpkin_data::game_event::GameEvent;
+ use pumpkin_data::tag;
+ use pumpkin_data::tag::Taggable;
+ use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
+@@ -24,13 +27,8 @@ pub struct FarmlandBlock;
+ 
+ impl BlockBehaviour for FarmlandBlock {
+     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
+-        // TODO: push up entities
+         if !can_place_at(args.world.as_ref(), args.position) {
+-            args.world.set_block_state(
+-                args.position,
+-                Block::DIRT.default_state.id,
+-                BlockFlags::NOTIFY_ALL,
+-            );
++            convert_to_dirt(args.world, args.position, None);
+         }
+     }
+ 
+@@ -76,11 +74,7 @@ impl BlockBehaviour for FarmlandBlock {
+                 );
+                 let dim = entity.entity_dimension.load();
+                 if can_trample && dim.width * dim.width * dim.height > 0.512 {
+-                    args.world.set_block_state(
+-                        &pos,
+-                        Block::DIRT.default_state.id,
+-                        BlockFlags::NOTIFY_ALL,
+-                    );
++                    convert_to_dirt(args.world, &pos, Some(args.entity));
+                 }
+             }
+         }
+@@ -119,12 +113,7 @@ impl BlockBehaviour for FarmlandBlock {
+                 .get_block(&args.position.up())
+                 .has_tag(&tag::Block::MINECRAFT_MAINTAINS_FARMLAND)
+             {
+-                //TODO push entities up
+-                args.world.set_block_state(
+-                    args.position,
+-                    Block::DIRT.default_state.id,
+-                    BlockFlags::NOTIFY_ALL,
+-                );
++                convert_to_dirt(args.world, args.position, None);
+             }
+         } else {
+             let event =
+@@ -153,6 +142,17 @@ impl BlockBehaviour for FarmlandBlock {
+     }
+ }
+ 
++pub(super) fn convert_to_dirt(world: &Arc<World>, pos: &BlockPos, source: Option<&dyn EntityBase>) {
++    let dirt = &Block::DIRT.default_state;
++    push_entities_up(world, world.get_block_state(pos), dirt, pos);
++    world.set_block_state(pos, dirt.id, BlockFlags::NOTIFY_ALL);
++    world.emit_game_event_with_context(
++        GameEvent::BlockChange.name(),
++        pos.to_centered_f64(),
++        &GameEventContext::new(source, Some(dirt)),
++    );
++}
++
+ fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
+     let above_pos = block_pos.up();
+     let state = world.get_block_state(&above_pos);
+@@ -182,3 +182,68 @@ fn is_water_nearby(world: &Arc<World>, block_pos: &BlockPos) -> bool {
+     }
+     false
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::block::blocks::dirt_path::DirtPathBlock;
++    use crate::entity::r#type::from_type;
++    use crate::test_support::TestServer;
++    use pumpkin_data::{dimension::Dimension, entity::EntityType};
++    use pumpkin_world::chunk::ChunkData;
++    use uuid::Uuid;
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn farmland_conversions_lift_only_overlapping_entities() {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let site = BlockPos::new(8, 64, 8);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        world.set_block_state(
++            &site.down(),
++            Block::STONE.default_state.id,
++            BlockFlags::NOTIFY_ALL,
++        );
++        let feet = Vector3::new(8.5, 64.9375, 8.5);
++        let other_feet = feet + Vector3::new(1.5, 0.0, 0.0);
++        let standing = from_type(&EntityType::ZOMBIE, feet, &world, Uuid::new_v4());
++        let nearby = from_type(&EntityType::ZOMBIE, other_feet, &world, Uuid::new_v4());
++        assert!(world.add_entity_silent(standing.clone()));
++        assert!(world.add_entity_silent(nearby.clone()));
++
++        for source in [&Block::FARMLAND, &Block::DIRT_PATH] {
++            let state = if source == &Block::FARMLAND {
++                FarmlandProperties { moisture: 0 }.to_state_id(source)
++            } else {
++                source.default_state.id
++            };
++            world.set_block_state(&site, state, BlockFlags::NOTIFY_ALL);
++            standing.get_entity().set_pos(feet);
++            if source == &Block::FARMLAND {
++                FarmlandBlock.random_tick(RandomTickArgs {
++                    world: &world,
++                    block: source,
++                    state_id: state,
++                    position: &site,
++                });
++            } else {
++                DirtPathBlock.on_scheduled_tick(OnScheduledTickArgs {
++                    world: &world,
++                    block: source,
++                    state_id: source.default_state.id,
++                    position: &site,
++                });
++            }
++            assert_eq!(world.get_block(&site), &Block::DIRT);
++            let y = standing.get_entity().pos.load().y;
++            assert!(
++                (y - (feet.y + 0.0625)).abs() < 1e-6,
++                "{source:?} did not lift feet: {y}"
++            );
++            assert!((nearby.get_entity().pos.load().y - other_feet.y).abs() < 1e-6);
++        }
++    }
++}
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+index d9748140..8c37c4bf 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+@@ -1,18 +1,19 @@
+ use std::sync::Arc;
+ 
+-use pumpkin_data::item::Item;
+-use pumpkin_data::{Block, BlockDirection, BlockStateId, block_properties::HorizontalFacing};
++use pumpkin_data::{
++    Block, BlockDirection, BlockState, BlockStateId, block_properties::HorizontalFacing,
++};
+ use pumpkin_macros::pumpkin_block;
+ use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+ use pumpkin_world::{tick::TickPriority, world::BlockFlags};
+ 
+ use crate::{
+     block::{
+-        BlockBehaviour, BrokenArgs, GetInsideCollisionShapeArgs, GetStateForNeighborUpdateArgs,
++        BlockBehaviour, GetInsideCollisionShapeArgs, GetStateForNeighborUpdateArgs,
+         OnEntityCollisionArgs, OnPlaceArgs, OnScheduledTickArgs, OnStateReplacedArgs, PlacedArgs,
+     },
+-    entity::EntityBase,
+-    world::World,
++    entity::{EntityBase, player::Player},
++    world::{World, game_event::GameEventContext},
+ };
+ 
+ use super::tripwire_hook::TripwireHookBlock;
+@@ -25,15 +26,7 @@ pub struct TripwireBlock;
+ 
+ impl BlockBehaviour for TripwireBlock {
+     fn get_inside_collision_shape(&self, args: GetInsideCollisionShapeArgs<'_>) -> BoundingBox {
+-        let props = TripwireProperties::from_state_id(args.state.id);
+-        if props.attached {
+-            BoundingBox::new(
+-                Vector3::new(0.0, 0.0625, 0.0),
+-                Vector3::new(1.0, 0.15625, 1.0),
+-            )
+-        } else {
+-            BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.5, 1.0))
+-        }
++        Self::wire_shape(TripwireProperties::from_state_id(args.state.id).attached)
+     }
+ 
+     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
+@@ -91,24 +84,6 @@ impl BlockBehaviour for TripwireBlock {
+         Self::update(args.world, args.position, args.state_id);
+     }
+ 
+-    fn broken(&self, args: BrokenArgs<'_>) {
+-        let has_shears = args.player.inventory().held_item().get_item() == &Item::SHEARS;
+-        if has_shears {
+-            let mut props = TripwireProperties::from_state_id(args.state.id);
+-            props.disarmed = true;
+-            args.world.set_block_state(
+-                args.position,
+-                props.to_state_id(args.block),
+-                BlockFlags::empty(),
+-            );
+-            args.world.emit_game_event(
+-                pumpkin_data::game_event::GameEvent::Shear.name(),
+-                args.position.to_centered_f64(),
+-            );
+-            // TODO: Deduct 1 durability from held shears (skip in Creative mode).
+-        }
+-    }
+-
+     fn get_state_for_neighbor_update(
+         &self,
+         args: GetStateForNeighborUpdateArgs<'_>,
+@@ -135,7 +110,7 @@ impl BlockBehaviour for TripwireBlock {
+             return;
+         }
+ 
+-        let aabb = BoundingBox::from_block(args.position);
++        let aabb = Self::wire_shape(props.attached).at_pos(*args.position);
+         let has_entity = args
+             .world
+             .get_entities_at_box(&aabb)
+@@ -170,6 +145,41 @@ impl BlockBehaviour for TripwireBlock {
+ }
+ 
+ impl TripwireBlock {
++    /// Disarm a wire before it leaves the world so the removal sees a cut string.
++    pub(crate) fn disarm_before_break(
++        world: &Arc<World>,
++        position: &BlockPos,
++        state: &'static BlockState,
++        player: &Player,
++    ) -> Option<&'static BlockState> {
++        let mut props = TripwireProperties::from_state_id(state.id);
++        props.disarmed = true;
++        let disarmed = props.to_state_id(&Block::TRIPWIRE);
++        world.set_block_state_if(
++            position,
++            disarmed,
++            BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::FORCE_STATE,
++            |current| current == state.id,
++        )?;
++        world.emit_game_event_with_context(
++            pumpkin_data::game_event::GameEvent::Shear.name(),
++            position.to_centered_f64(),
++            &GameEventContext::new(Some(player), None),
++        );
++        Some(disarmed.to_state())
++    }
++
++    fn wire_shape(attached: bool) -> BoundingBox {
++        if attached {
++            BoundingBox::new(
++                Vector3::new(0.0, 0.0625, 0.0),
++                Vector3::new(1.0, 0.15625, 1.0),
++            )
++        } else {
++            BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.5, 1.0))
++        }
++    }
++
+     fn update(world: &Arc<World>, pos: &BlockPos, state_id: BlockStateId) {
+         for dir in [BlockDirection::South, BlockDirection::West] {
+             for i in 1..42 {
+@@ -212,3 +222,141 @@ impl TripwireBlock {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        entity::{ai::test_support as ai_test, r#type::from_type},
++        test_support::TestServer,
++    };
++    use pumpkin_data::{
++        dimension::Dimension, entity::EntityType, item::Item, item_stack::ItemStack,
++    };
++    use pumpkin_inventory::Inventory as _;
++    use pumpkin_util::GameMode;
++    use pumpkin_world::chunk::ChunkData;
++    use uuid::Uuid;
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_shears_wear() -> Result<(), Box<dyn std::error::Error>> {
++        for (mode, expected) in [(GameMode::Survival, 1), (GameMode::Creative, 0)] {
++            assert_eq!(
++                tripwire_shears_break(mode).await?.0,
++                expected,
++                "shears wear in {mode:?}"
++            );
++        }
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_shears_disarm_precedes_removal() -> Result<(), Box<dyn std::error::Error>> {
++        let (_, gone, powered) = tripwire_shears_break(GameMode::Survival).await?;
++        assert!(gone, "cut wire should be removed");
++        assert!(!powered, "cut wire should not pulse hooks");
++        Ok(())
++    }
++
++    async fn tripwire_shears_break(
++        mode: GameMode,
++    ) -> Result<(i32, bool, bool), Box<dyn std::error::Error>> {
++        let directory = tempfile::tempdir()?;
++        let server = ai_test::server(&directory).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, _client) = ai_test::java_sound_recipient(&server, &world, "WireMiner")?;
++        player
++            .permission_lvl
++            .store(pumpkin_util::permission::PermissionLvl::Four);
++        let site = BlockPos::new(8, 64, 8);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        let east = site.offset(BlockDirection::East.to_offset());
++        let west = site.offset(BlockDirection::West.to_offset());
++        for (side, facing) in [
++            (BlockDirection::East, HorizontalFacing::West),
++            (BlockDirection::West, HorizontalFacing::East),
++        ] {
++            world.set_block_state(
++                &site.offset_dir(side.to_offset(), 2),
++                Block::STONE.default_state.id,
++                BlockFlags::NOTIFY_ALL,
++            );
++            let mut hook = TripwireHookProperties::default(&Block::TRIPWIRE_HOOK);
++            hook.facing = facing;
++            world.set_block_state(
++                &site.offset(side.to_offset()),
++                hook.to_state_id(&Block::TRIPWIRE_HOOK),
++                BlockFlags::NOTIFY_ALL,
++            );
++        }
++        let mut wire = TripwireProperties::default(&Block::TRIPWIRE);
++        wire.east = true;
++        wire.west = true;
++        player.gamemode.store(mode);
++        player
++            .inventory()
++            .set_stack(0, ItemStack::new(1, &Item::SHEARS));
++        world.set_block_state(
++            &site,
++            wire.to_state_id(&Block::TRIPWIRE),
++            BlockFlags::NOTIFY_ALL,
++        );
++        let hooks = || {
++            [west, east]
++                .map(|p| TripwireHookProperties::from_state_id(world.get_block_state_id(&p)))
++        };
++        assert!(
++            hooks().iter().all(|hook| hook.attached && !hook.powered),
++            "expected live but unpowered fixture"
++        );
++        assert!(player.break_block(&world, &site));
++        Ok((
++            player.inventory().held_item().get_damage(),
++            world.get_block(&site) == &Block::AIR,
++            hooks().iter().any(|hook| hook.powered),
++        ))
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn tripwire_recheck_uses_current_shape() {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let site = BlockPos::new(4, 64, 5);
++        world
++            .level
++            .loaded_chunks
++            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
++        let cases = [
++            (true, 0.4, false),
++            (true, 0.1, true),
++            (false, 0.4, true),
++            (false, 0.6, false),
++        ];
++        for (i, (attached, feet_y, expected_power)) in cases.into_iter().enumerate() {
++            let position = BlockPos::new(4 + (i as i32) * 3, 64, 5);
++            let mut props = TripwireProperties::default(&Block::TRIPWIRE);
++            props.attached = attached;
++            props.powered = true;
++            let state_id = props.to_state_id(&Block::TRIPWIRE);
++            world.set_block_state(&position, state_id, BlockFlags::empty());
++            let feet = position.to_f64() + Vector3::new(0.5, feet_y, 0.5);
++            let stand = from_type(&EntityType::ARMOR_STAND, feet, &world, Uuid::new_v4());
++            assert!(world.add_entity_silent(stand));
++            TripwireBlock.on_scheduled_tick(OnScheduledTickArgs {
++                world: &world,
++                block: &Block::TRIPWIRE,
++                state_id,
++                position: &position,
++            });
++            let after = TripwireProperties::from_state_id(world.get_block_state_id(&position));
++            assert_eq!(after.attached, attached, "setup changed the wire type");
++            assert_eq!(
++                after.powered, expected_power,
++                "wire power with attached={attached} and entity feet at +{feet_y}"
++            );
++        }
++    }
++}
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 9d43a3a1..cc043358 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -2530,7 +2530,14 @@ impl Player {
+             return;
+         }
+ 
+-        if Block::from_state_id(state.id).hardness <= 0.0 {
++        let block = Block::from_state_id(state.id);
++        // ShearsItem.mineBlock charges by its Tool component even at zero hardness, except fire.
++        let skip_damage = if tool.get_item() == &pumpkin_data::item::Item::SHEARS {
++            block.has_tag(&tag::Block::MINECRAFT_FIRE)
++        } else {
++            block.hardness <= 0.0
++        };
++        if skip_damage {
+             return;
+         }
+ 
+diff --git a/crates/pumpkin-core/src/net/java/play/use_item_on.rs b/crates/pumpkin-core/src/net/java/play/use_item_on.rs
+index d41b08ab..b2455311 100644
+--- a/crates/pumpkin-core/src/net/java/play/use_item_on.rs
++++ b/crates/pumpkin-core/src/net/java/play/use_item_on.rs
+@@ -3,6 +3,8 @@ use super::*;
+ use crate::block::BlockPlaceContext;
+ use crate::item::registry::{should_defer_use_on_stat, should_try_block_placement};
+ use pumpkin_data::block_properties::BlockProperties;
++use pumpkin_data::data_component::DataComponent;
++use pumpkin_data::data_component_impl::BlockTransformerImpl;
+ use pumpkin_inventory::Inventory;
+ 
+ impl JavaClient {
+@@ -189,6 +191,22 @@ impl JavaClient {
+             return Ok(());
+         }
+ 
++        // Holding an offhand blocking item defers the main-hand block transform unless sneaking.
++        // Leave block interactions above, and the later offhand use packet, untouched.
++        if matches!(hand, Hand::Right)
++            && !sneaking
++            && !off_hand_item_empty
++            && item
++                .get_data_component::<BlockTransformerImpl>()
++                .and_then(BlockTransformerImpl::get_transformer)
++                .is_some()
++            && inventory
++                .off_hand_item()
++                .has_data_component(DataComponent::BlocksAttacks)
++        {
++            return Ok(());
++        }
++
+         // TODO: reject unloaded target (get_block_state_id_if_loaded), teleport may unload it
+         // fresh block: event and block handlers may change it
+         let block = world.get_block(&position);
+@@ -658,6 +676,72 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn farmland_tools_follow_vanilla_offhand_priority()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let server = TestServer::new();
++        let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
++        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "FarmTools")?;
++        let pos = BlockPos::new(8, 64, 8);
++        world
++            .level
++            .loaded_chunks
++            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
++        world.set_block_state(
++            &pos.down(),
++            Block::STONE.default_state.id,
++            BlockFlags::NOTIFY_ALL,
++        );
++        player.set_client_loaded(true);
++        player.permission_lvl.store(PermissionLvl::Four);
++        let _ = player.set_gamemode(GameMode::Survival);
++        assert_eq!(player.gamemode.load(), GameMode::Survival);
++        player.teleport(Vector3::new(8.5, 64.0, 10.5), None, None, player.world());
++        let client = player.client.java().ok_or("missing Java client")?;
++        let inventory = player.inventory();
++        let mut packet = use_on_top(pos);
++        let transforms = [
++            (&Item::IRON_HOE, &Block::DIRT, &Block::FARMLAND),
++            (&Item::IRON_AXE, &Block::OAK_LOG, &Block::STRIPPED_OAK_LOG),
++            (
++                &Item::IRON_AXE,
++                &Block::WAXED_COPPER_BLOCK,
++                &Block::COPPER_BLOCK,
++            ),
++            (
++                &Item::IRON_AXE,
++                &Block::EXPOSED_COPPER,
++                &Block::COPPER_BLOCK,
++            ),
++            (&Item::IRON_SHOVEL, &Block::GRASS_BLOCK, &Block::DIRT_PATH),
++        ];
++        for (tool, before, transformed) in transforms {
++            for (sneaking, offhand, expected) in [
++                (false, &Item::SHIELD, before),
++                (true, &Item::SHIELD, transformed),
++                (false, &Item::STICK, transformed),
++            ] {
++                world.set_block_state(&pos, before.default_state.id, BlockFlags::NOTIFY_ALL);
++                player.get_entity().set_sneaking(sneaking);
++                inventory.set_stack_in_hand(Hand::Right, ItemStack::new(1, tool));
++                inventory.set_stack_in_hand(Hand::Left, ItemStack::new(1, offhand));
++                client.handle_use_item_on(&player, &packet, &server)?;
++                assert_eq!(world.get_block(&pos), expected);
++                assert_eq!(
++                    inventory.get_stack_in_hand(Hand::Right).get_damage(),
++                    i32::from(expected != before)
++                );
++            }
++        }
++        world.set_block_state(&pos, Block::DIRT.default_state.id, BlockFlags::NOTIFY_ALL);
++        inventory.set_stack_in_hand(Hand::Right, ItemStack::new(1, &Item::SHIELD));
++        inventory.set_stack_in_hand(Hand::Left, ItemStack::new(1, &Item::IRON_HOE));
++        packet.hand = VarInt(1);
++        client.handle_use_item_on(&player, &packet, &server)?;
++        assert_eq!(world.get_block(&pos), &Block::FARMLAND);
++        Ok(())
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn sign_formatting_and_applicator_statistics() -> Result<(), Box<dyn std::error::Error>> {
+         use crate::block::entities::sign::SignEntityRef;
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 2248d663..e5571ab8 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -10,7 +10,7 @@ use crate::world::redstone::moving_blocks::MovingBlocks;
+ use crossbeam::channel::Receiver;
+ use dashmap::DashMap;
+ use pumpkin_data::chunk::Biome;
+-use pumpkin_data::item::{BedrockItem, BedrockItemVersion};
++use pumpkin_data::item::{BedrockItem, BedrockItemVersion, Item};
+ use pumpkin_data::packet::CURRENT_MC_VERSION;
+ use pumpkin_data::poi_type::PoiType;
+ use pumpkin_protocol::bedrock::client::item_registry::{CItemRegistry, ItemData};
+@@ -5381,10 +5381,10 @@ impl World {
+         broken_block_state: &'static BlockState,
+         cause: Option<&Arc<Player>>,
+         breaker: Option<&dyn EntityBase>,
+-        mining: bool,
++        mining_tool: Option<&ItemStack>,
+     ) -> Option<&'static BlockState> {
+         // Both tool and projectile shattering must wait for the break veto.
+-        let broken_block_state =
++        let mut broken_block_state =
+             crate::block::blocks::decorated_pot::DecoratedPotBlock::will_destroy(
+                 self,
+                 position,
+@@ -5393,7 +5393,23 @@ impl World {
+                 breaker,
+             )?;
+         // Block.playerWillDestroy runs after the break veto and before removal.
+-        if let Some(player) = cause.filter(|_| mining) {
++        if let (Some(player), Some(tool)) = (cause, mining_tool) {
++            if broken_block_state.id.to_block() == &Block::TRIPWIRE
++                && tool.get_item() == &Item::SHEARS
++            {
++                broken_block_state =
++                    crate::block::blocks::redstone::tripwire::TripwireBlock::disarm_before_break(
++                        self,
++                        position,
++                        broken_block_state,
++                        player,
++                    )?;
++                if self.get_block_state_id(position) != broken_block_state.id
++                    || !Arc::ptr_eq(&player.world(), self)
++                {
++                    return None;
++                }
++            }
+             self.emit_game_event_with_context(
+                 pumpkin_data::game_event::GameEvent::BlockDestroy.name(),
+                 position.to_centered_f64(),
+@@ -5430,13 +5446,7 @@ impl World {
+         let state_id = broken_block_state.id;
+         let (experience, heart) =
+             self.fire_block_break_event(position, broken_block, state_id, cause, &mut flags)?;
+-        let state = self.will_destroy(
+-            position,
+-            broken_block_state,
+-            cause,
+-            breaker,
+-            mining_tool.is_some(),
+-        )?;
++        let state = self.will_destroy(position, broken_block_state, cause, breaker, mining_tool)?;
+         let infested = broken_block.id.host_by_infested().is_some();
+         let tool = mining_tool
+             .cloned()
