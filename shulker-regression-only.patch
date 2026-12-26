@@ -1,7 +1,8 @@
 diff --git a/crates/pumpkin-core/src/block/entities/shulker_box.rs b/crates/pumpkin-core/src/block/entities/shulker_box.rs
+index 87608ec9..d46da66a 100644
 --- a/crates/pumpkin-core/src/block/entities/shulker_box.rs
 +++ b/crates/pumpkin-core/src/block/entities/shulker_box.rs
-@@ -457,3 +457,183 @@
+@@ -457,3 +457,184 @@ mod tests {
          assert_eq!(nbt.get_string("CustomName"), Some("Box"));
      }
  }
@@ -19,7 +20,8 @@ diff --git a/crates/pumpkin-core/src/block/entities/shulker_box.rs b/crates/pump
 +    use pumpkin_data::{Block, game_event::GameEvent};
 +    use pumpkin_util::GameMode;
 +    use pumpkin_util::math::vector3::Vector3;
-+    use pumpkin_world::{chunk::ChunkData, dimension::Dimension};
++    use pumpkin_data::dimension::Dimension;
++    use pumpkin_world::chunk::ChunkData;
 +    use std::sync::Mutex;
 +
 +    type Heard = (GameEvent, uuid::Uuid, Vector3<f64>);
