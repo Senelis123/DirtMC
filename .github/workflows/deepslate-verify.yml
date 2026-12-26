@@ -2,31 +2,30 @@ name: DirtMC verification
 
 on:
   push:
-    branches: [dirtmc-integration-lab]
+    branches: [dirtmc-beardifier-lab]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'integration-lab.patch'
-      - 'integration-lab-source.sha256'
-      - 'perlin_vertical_replay.rs'
-      - 'benchmark_pregen_full.py'
-      - 'compare_pregen_terrain.py'
-      - 'prepare_verification.py'
+      - 'beardifier-candidate.patch'
+      - 'beardifier-source.sha256'
+      - 'dirtmc_beardifier_fixture.rs'
+      - 'benchmark_beardifier_pregen.py'
+      - 'prepare_beardifier_verification.py'
 
 permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-integration-lab
+  group: dirtmc-beardifier-lab
   cancel-in-progress: false
 
 jobs:
-  integrated-candidate:
+  beardifier-candidate:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
     timeout-minutes: 140
     env:
       RUST_VERSION: '1.101.0'
-      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
+      UPSTREAM_BASE: 7e06dabc26eec3233cf2480e1c54fbecb8078135
       BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
@@ -61,7 +60,7 @@ jobs:
           git -C harness checkout --detach "$GITHUB_SHA"
           test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
           git -C harness diff --exit-code "$BENCHMARK_BASE" "$GITHUB_SHA" -- benchmark_replay.py crates tools Cargo.lock Cargo.toml
-          sha256sum harness/integration-lab.patch harness/integration-lab-source.sha256 harness/perlin_vertical_replay.rs harness/benchmark_replay.py harness/benchmark_pregen_full.py harness/compare_pregen_terrain.py harness/prepare_verification.py
+          sha256sum harness/integration-lab.patch harness/integration-lab-source.sha256 harness/beardifier-candidate.patch harness/beardifier-source.sha256 harness/dirtmc_beardifier_fixture.rs harness/benchmark_replay.py harness/benchmark_beardifier_pregen.py harness/compare_pregen_terrain.py harness/prepare_beardifier_verification.py
           upstream=https://github.com/Pumpkin-MC/Pumpkin.git
           current=$(git ls-remote "$upstream" refs/heads/master | cut -f1)
           test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck the isolated candidate.\n' "$current" >&2; exit 1; }
@@ -73,117 +72,45 @@ jobs:
             test "$(git -C "$tree" rev-parse HEAD)" = "$UPSTREAM_BASE"
             git -C "$tree" submodule update --init --recursive --depth=1
           done
-          git -C candidate apply --check "$GITHUB_WORKSPACE/harness/integration-lab.patch"
-          git -C candidate apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
-          git -C candidate diff --check
-          cut -d ' ' -f 3- harness/integration-lab-source.sha256 | LC_ALL=C sort > "$RUNNER_TEMP/integration-expected"
-          git -C candidate diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/integration-actual"
-          diff -u "$RUNNER_TEMP/integration-expected" "$RUNNER_TEMP/integration-actual"
-          (cd candidate && sha256sum -c ../harness/integration-lab-source.sha256)
-          git -C base diff --exit-code
+          for tree in base candidate; do
+            git -C "$tree" apply --check "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+            git -C "$tree" apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+            (cd "$tree" && sha256sum -c ../harness/integration-lab-source.sha256)
+            test "$(sha256sum "$tree/assets/tests/structure_starts.json" | cut -d ' ' -f 1)" = 0106a6f60d752a7a45deced5cdc15fc4b27da08c90005855f9fca20732befa0f
+          done
+          git -C candidate apply --check "$GITHUB_WORKSPACE/harness/beardifier-candidate.patch"
+          git -C candidate apply "$GITHUB_WORKSPACE/harness/beardifier-candidate.patch"
+          (cd candidate && sha256sum -c ../harness/beardifier-source.sha256)
+          for tree in base candidate; do git -C "$tree" diff --check; done
           cmp base/Cargo.lock candidate/Cargo.lock
-      - name: Compare every output bit from independently compiled Perlin kernels
+      - name: Replay adapted terrain from independently built world test binaries
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           for tree in base candidate; do
-            example="$tree/crates/pumpkin-util/examples/perlin_vertical_replay.rs"
-            mkdir -p "$(dirname "$example")"
-            cp harness/perlin_vertical_replay.rs "$example"
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-replay-$tree"
+            source="$tree/crates/pumpkin-world/src/generation/noise/router/density_function/beardifier.rs"
+            fixture="$(dirname "$source")/dirtmc_beardifier_fixture.rs"
+            cp "$source" "$RUNNER_TEMP/$tree-beardifier-pure.rs"
+            cp harness/dirtmc_beardifier_fixture.rs "$fixture"
+            printf '\n#[cfg(test)]\n#[path = "dirtmc_beardifier_fixture.rs"]\nmod dirtmc_beardifier_fixture;\n' >> "$source"
+            export DIRTMC_BEARD_REPLAY="$RUNNER_TEMP/beardifier-$tree.bin"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/beardifier-native-$tree"
             test ! -e "$CARGO_TARGET_DIR"
-            (cd "$tree" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin-util --example perlin_vertical_replay)
-            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perlin_vertical_replay" "$RUNNER_TEMP/perlin-replay-$tree"
-            "$RUNNER_TEMP/perlin-replay-$tree" replay > "$RUNNER_TEMP/perlin-$tree.bin"
-            rm -- "$example"
+            (cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-world --lib \
+              generation::noise::router::density_function::beardifier::dirtmc_beardifier_fixture::structure_adaptation_replay_matches_exact_block_states \
+              -- --exact --nocapture) | tee "$RUNNER_TEMP/beardifier-$tree.log"
+            test "$(grep -c 'BEARDIFIER_FIXTURE=' "$RUNNER_TEMP/beardifier-$tree.log")" = 2
+            test "$(grep -c 'BEARDIFIER_EFFECT=' "$RUNNER_TEMP/beardifier-$tree.log")" = 2
+            grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/beardifier-$tree.log"
+            test "$(wc -c < "$DIRTMC_BEARD_REPLAY")" = 905596
+            cp "$RUNNER_TEMP/$tree-beardifier-pure.rs" "$source"
+            rm -- "$fixture"
             (cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
-          if cmp -s "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-candidate"; then
-            echo 'Unexpected identical replay binaries.' >&2; exit 1
-          fi
-          sha256sum "$RUNNER_TEMP"/perlin-replay-{base,candidate} "$RUNNER_TEMP"/perlin-{base,candidate}.bin
-          test "$(wc -c < "$RUNNER_TEMP/perlin-base.bin")" = 6759680
-          cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-candidate.bin"
-          echo 'PERLIN_REPLAY=1689920 bit-identical f32 outputs (including untouched tail sentinels)'
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-util-tests"
-          (cd candidate && cargo +"$RUST_VERSION" test --locked -p pumpkin-util --lib -- --test-threads=1) \
-            | tee "$RUNNER_TEMP/perlin-util-tests.txt"
-          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/perlin-util-tests.txt"
-          (cd candidate && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
-      - name: Verify both farmland regressions, including the Java packet path
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib farmland_ -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/farmland-regressions.txt"
-          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/farmland-regressions.txt"
-          grep -E '^test .*farmland_conversions_lift_only_overlapping_entities \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
-          grep -E '^test .*farmland_tools_follow_vanilla_offhand_priority \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
-      - name: Verify all three tripwire regressions with farmland present
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::redstone::tripwire::tests::tripwire_ -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -E '^test .*tripwire_recheck_uses_current_shape \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -E '^test .*tripwire_shears_wear \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -E '^test .*tripwire_shears_disarm_precedes_removal \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
-      - name: Verify the shulker regression on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::entities::shulker_box::shulker_event_parity::shulker_same_tick_events_from_first_and_last_viewers -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/shulker-regression.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/shulker-regression.txt"
-          grep -E '^test .*shulker_same_tick_events_from_first_and_last_viewers \.\.\. ok$' "$RUNNER_TEMP/shulker-regression.txt"
-      - name: Verify the cushion regression on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::cushion::cushion_sound_parity::cushion_get_up_only_on_live_audible_dismount -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/cushion-regression.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cushion-regression.txt"
-          grep -E '^test .*cushion_get_up_only_on_live_audible_dismount \.\.\. ok$' "$RUNNER_TEMP/cushion-regression.txt"
-      - name: Verify armor stand direct-fire parity on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::armor_stand::armor_stand_fire_parity::armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/armor-stand-candidate.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/armor-stand-candidate.txt"
-          grep -E '^test .*armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold \.\.\. ok$' "$RUNNER_TEMP/armor-stand-candidate.txt"
-      - name: Verify painting wall-support parity on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::painting::support_parity::periodic_painting_wall_support_matches_vanilla -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/painting-candidate.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/painting-candidate.txt"
-          grep -E '^test .*periodic_painting_wall_support_matches_vanilla \.\.\. ok$' "$RUNNER_TEMP/painting-candidate.txt"
-      - name: Verify live and orphan moving piston use on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::piston::piston_extension::vanilla_moving_piston::use_removes_only_moving_piston_without_block_entity -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/orphan-moving-piston.txt"
-          grep -E '^test .*use_removes_only_moving_piston_without_block_entity \.\.\. ok$' "$RUNNER_TEMP/orphan-moving-piston.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/orphan-moving-piston.txt"
-      - name: Verify generated plugin API and dispatch coverage
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" run --locked -p pumpkin-codegen -- api check
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-api-compiler coverage::tests::dispatch_inventory
+          sha256sum "$RUNNER_TEMP"/beardifier-{base,candidate}.bin
+          cmp "$RUNNER_TEMP/beardifier-base.bin" "$RUNNER_TEMP/beardifier-candidate.bin"
+          echo 'BEARDIFIER_NATIVE_REPLAY=393216 bit-identical u16 states and 29791 bit-identical f32 outputs'
       - name: Independently build both release executables with identical options
         shell: bash
         run: |
@@ -256,12 +183,12 @@ jobs:
           python3 -m venv "$out/venv"
           python="$out/venv/bin/python3"
           "$python" -m pip install --disable-pip-version-check --only-binary=:all: 'nbtlib==2.0.4' 'lz4==4.4.5' 'numpy==2.2.6'
-          "$python" prepare_verification.py "$out/assets" --pregen-only \
+          "$python" prepare_beardifier_verification.py "$out/assets" --pregen-only \
             --base "$RUNNER_TEMP/pumpkin-base" --candidate "$RUNNER_TEMP/pumpkin-candidate"
           sha256sum "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"
           cat "$out/assets/builds.json"
           for cpus in 1 2; do
-            "$python" benchmark_pregen_full.py "$out/assets/builds.json" "$out/pregen-$cpus" \
+            "$python" benchmark_beardifier_pregen.py "$out/assets/builds.json" "$out/pregen-$cpus" \
               --cpus "$cpus" --repeat 4 --balanced --distinct-cores --discard-worlds
           done
           "$python" - "$out" <<'PY'
@@ -273,8 +200,8 @@ jobs:
           results = []
           for count in (1, 2):
               rows = json.loads((path / f'pregen-{count}/results.json').read_text())
-              labels = ['calcite','stock-pumpkin','upstream-base','candidate-integrated']
-              if len(rows) != 16 or any(row['states'] != {'minecraft:full': 1024} or len(row['cpus']) != count for row in rows):
+              labels = ['calcite','stock-pumpkin','base-integrated','candidate-beardifier']
+              if len(rows) != 16 or any(row['states'] != {'minecraft:full': 1024} or len(row['cpus']) != count or row['seed'] != '4458871359951470451' or row['center'] != [-1472, 272] for row in rows):
                   raise SystemExit('Incomplete or non-comparable pregeneration data')
               edges = {pair for start in range(0,16,4) for pair in pairwise(row['label'] for row in rows[start:start+4])}
               if edges != {(a,b) for a in labels for b in labels if a!=b}:
@@ -288,9 +215,9 @@ jobs:
                       v = [r[field] for r in subset]
                       result[field] = {'median':median(v),'min':min(v),'max':max(v)}
                   results.append(result)
-              upstream = [r['pregen_save_s'] for r in rows if r['label']=='upstream-base']
-              candidate = [r['pregen_save_s'] for r in rows if r['label']=='candidate-integrated']
+              upstream = [r['pregen_save_s'] for r in rows if r['label']=='base-integrated']
+              candidate = [r['pregen_save_s'] for r in rows if r['label']=='candidate-beardifier']
               results.append({'guest_cores':count,'paired_base_over_integrated_ratios':[a/b for a,b in zip(upstream,candidate,strict=True)]})
-          print('INTEGRATION_FOUR_WAY_FULL_PREGEN=' + json.dumps(results,separators=(',',':')))
+          print('BEARDIFIER_FOUR_WAY_FULL_PREGEN=' + json.dumps(results,separators=(',',':')))
           PY
       # No releases, deploys, artifact uploads, secrets, or write permissions.
