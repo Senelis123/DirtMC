@@ -1,0 +1,134 @@
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index cb33192b..e9a8c92b 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -1,5 +1,6 @@
+ mod late_peaceful_tests;
+ mod tnt_bench;
++mod sculk_catalyst_order_tests;
+ 
+ #[tokio::test]
+ async fn gateway_result_only_completes_the_original_use() -> Result<(), Box<dyn std::error::Error>>
+diff --git a/crates/pumpkin-core/src/world/tests/sculk_catalyst_order_tests.rs b/crates/pumpkin-core/src/world/tests/sculk_catalyst_order_tests.rs
+new file mode 100644
+index 00000000..1e957f31
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/tests/sculk_catalyst_order_tests.rs
+@@ -0,0 +1,117 @@
++use crate::block::entities::sculk_catalyst::SculkCatalystBlockEntity;
++use crate::entity::{Entity, EntityBase, ai::test_support, mob::zombie::zombie::ZombieEntity};
++use crate::plugin::PluginManager;
++use pumpkin_config::world::EntityIslandsConfig;
++use pumpkin_data::{
++    Block, block_properties::SculkCatalystLikeProperties, damage::DamageType, dimension::Dimension,
++    entity::EntityType,
++};
++use pumpkin_nbt::{NbtCompound, tag::NbtTag};
++use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
++use pumpkin_world::chunk::ChunkData;
++use std::sync::Arc;
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn saved_catalyst_outside_active_ring_still_requires_ordered_entity_ticks()
++-> Result<(), Box<dyn std::error::Error>> {
++    let folder = tempfile::tempdir()?;
++    let server = test_support::server(&folder).await?;
++    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++    let near = Vector2::new(0, 0);
++    let neighbor = Vector2::new(1, 0);
++    let death = BlockPos::new(13, 64, 5);
++    let catalyst = BlockPos::new(17, 64, 5);
++    let left = ChunkData::empty_sync(0, 0);
++    let right = ChunkData::empty_sync(1, 0);
++    world.level.loaded_chunks.insert(near, left);
++    world.level.loaded_chunks.insert(neighbor, right.clone());
++    test_support::load_entities(&world, near);
++    *world.active_chunks.write().unwrap() = Arc::new(rustc_hash::FxHashSet::from_iter([near]));
++    assert!(world.level.is_chunk_loaded(&neighbor));
++    assert!(!world.active_chunks.read().unwrap().contains(&neighbor));
++
++    let entities: Vec<Arc<dyn EntityBase>> = (0..16)
++        .map(|index| {
++            Arc::new(Entity::new(
++                world.clone(),
++                Vector3::new(13.5 + f64::from(index) * 256.0, 64.0, 5.5),
++                &EntityType::PIG,
++            )) as Arc<dyn EntityBase>
++        })
++        .collect();
++    let tickable: Vec<_> = entities.iter().collect();
++    let config = EntityIslandsConfig::default();
++    let plugins = PluginManager::new(Vec::new());
++    let can_tick_in_parallel = || {
++        world
++            .plan_entity_islands(&plugins, &config, &entities, &tickable, &[])
++            .is_some_and(|plan| plan.islands.len() > 1)
++    };
++    assert!(
++        can_tick_in_parallel(),
++        "no-catalyst control needs multiple entity islands"
++    );
++
++    // A saved chunk exposes the block and pending NBT without installing its entity yet.
++    right.set_block_absolute_y(1, 64, 5, Block::SCULK_CATALYST.default_state.id);
++    let mut data = NbtCompound::new();
++    data.put_string("id", SculkCatalystBlockEntity::ID.into());
++    data.put_int("x", catalyst.0.x);
++    data.put_int("y", catalyst.0.y);
++    data.put_int("z", catalyst.0.z);
++    data.put_list("cursors", Vec::new());
++    world.add_block_entity_nbt(catalyst, &data);
++    assert!(
++        world.get_live_block_entity(&catalyst).is_none(),
++        "pending must not already be live"
++    );
++    assert!(
++        right
++            .pending_block_entities
++            .lock()
++            .unwrap()
++            .contains_key(&catalyst)
++    );
++    assert!(world.ticking_block_entities.get(&neighbor).is_none());
++    let pending_plan_parallel = can_tick_in_parallel();
++
++    // Drive the actual death path after capturing the plan. It must find the saved neighbor
++    // without a caller manually promoting it, and charge once at the expected position.
++    let zombie = ZombieEntity::new(Entity::new(
++        world.clone(),
++        death.to_centered_f64(),
++        &EntityType::ZOMBIE,
++    ));
++    let expected = zombie.get_experience_reward(None);
++    assert!(expected > 0);
++    assert!(world.spawn_entity(zombie.clone()));
++    zombie
++        .get_living_entity()
++        .ok_or("missing living entity")?
++        .on_death(DamageType::GENERIC_KILL, None, None);
++    assert!(
++        world.get_live_block_entity(&catalyst).is_some(),
++        "death must promote the neighbor"
++    );
++    assert!(SculkCatalystLikeProperties::from_state_id(world.get_block_state_id(&catalyst)).bloom);
++    let snapshot = world
++        .get_block_entity_nbt(&catalyst)
++        .ok_or("missing catalyst snapshot")?;
++    let cursors = snapshot.get_list("cursors").ok_or("missing charge list")?;
++    assert_eq!(cursors.len(), 1);
++    let NbtTag::Compound(cursor) = &cursors[0] else {
++        return Err("expected a cursor compound".into());
++    };
++    assert_eq!(cursor.get_int("charge"), Some(expected as i32));
++    assert!(world.is_block_tick_scheduled(&catalyst, &Block::SCULK_CATALYST));
++    assert!(
++        !can_tick_in_parallel(),
++        "live catalyst control requires ordered ticks"
++    );
++    server.shutdown().await;
++    assert!(
++        !pending_plan_parallel,
++        "saved catalyst could bloom after planning a parallel entity turn"
++    );
++    Ok(())
++}
