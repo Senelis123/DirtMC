@@ -1,0 +1,51 @@
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -1976,6 +1976,30 @@
+         }
+     }
+ 
++    /// A death can promote a saved Catalyst in a loaded neighbor that does not tick yet.
++    /// This snapshot gate deliberately takes the serial path for both pending and live
++    /// Catalysts. It does not hold a guard across later chunk publication or entity turns.
++    fn has_catalyst_in_loaded_tick_snapshot(&self) -> bool {
++        use crate::block::entities::sculk_catalyst::SculkCatalystBlockEntity;
++
++        // Look at the ticker map and saved data separately, without holding one while
++        // acquiring the other. Chunk storage likewise takes the chunk guard before NBT.
++        self.ticking_block_entities.iter().any(|chunk| {
++            chunk
++                .value()
++                .values()
++                .any(|entity| entity.as_any().is::<SculkCatalystBlockEntity>())
++        }) || self.level.loaded_chunks.iter().any(|chunk| {
++            chunk
++                .value()
++                .pending_block_entities
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .values()
++                .any(|nbt| nbt.get_string("id") == Some(SculkCatalystBlockEntity::ID))
++        })
++    }
++
+     fn plan_entity_islands(
+         &self,
+         plugins: &crate::plugin::PluginManager,
+@@ -1996,16 +2020,7 @@
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                 .should_plan(tickable.len());
+         if plan_islands {
+-            // A death can pulse a catalyst up to eight blocks away and synchronously
+-            // notify its neighbours. Until that reach is modelled, preserve entity
+-            // order in worlds with a live catalyst, not across unrelated dimensions.
+-            if self.ticking_block_entities.iter().any(|chunk| {
+-                chunk.value().values().any(|entity| {
+-                    entity
+-                        .as_any()
+-                        .is::<crate::block::entities::sculk_catalyst::SculkCatalystBlockEntity>()
+-                })
+-            }) {
++            if self.has_catalyst_in_loaded_tick_snapshot() {
+                 return None;
+             }
+             let islands = (|| {
