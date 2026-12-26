@@ -1,7 +1,7 @@
 name: DirtMC verification
 on:
   push:
-    branches: [dirtmc-piston-break-check]
+    branches: [dirtmc-piston-break-check-r2]
     paths:
       - '.github/workflows/deepslate-verify.yml'
       - 'moving-piston-break-test-only.patch'
@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: dirtmc-piston-break-check
+  group: dirtmc-piston-break-check-r2
   cancel-in-progress: false
 jobs:
   moving-piston-break:
@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
+      UPSTREAM_BASE: 7e06dabc26eec3233cf2480e1c54fbecb8078135
       HARNESS_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
       RUST_VERSION: '1.101.0'
       CARGO_BUILD_JOBS: '2'
@@ -59,16 +59,22 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
+          failed=0
           for tree in base candidate; do
             log="$RUNNER_TEMP/break-$tree.txt"
             export CARGO_TARGET_DIR="$RUNNER_TEMP/build-$tree"
             test ! -e "$CARGO_TARGET_DIR"
-            (cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib \
-              world::tests::moving_piston_break_tests::survival_break_of_orphan_moving_piston_removes_only_extended_base_without_drops \
-              -- --exact --test-threads=1) | tee "$log"
-            grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
-            grep -E '^test .*survival_break_of_orphan_moving_piston_removes_only_extended_base_without_drops \.\.\. ok$' "$log"
-            echo "PISTON_BREAK=$tree pass"
+            if (cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib \
+                world::tests::moving_piston_break_tests::survival_break_of_orphan_moving_piston_removes_only_extended_base_without_drops \
+                -- --exact --test-threads=1) | tee "$log" &&
+                grep -F 'test result: ok. 1 passed; 0 failed;' "$log" &&
+                grep -E '^test .*survival_break_of_orphan_moving_piston_removes_only_extended_base_without_drops \.\.\. ok$' "$log"; then
+              echo "PISTON_BREAK=$tree pass"
+            else
+              echo "PISTON_BREAK=$tree failed; inspect this target's raw diagnostics"
+              failed=1
+            fi
             (cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
+          test "$failed" = 0
       # Local fixture only. No release, deployment, credentials or production change.
