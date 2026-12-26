@@ -2,168 +2,295 @@ name: DirtMC verification
 
 on:
   push:
-    branches: [deepslate-benchmarks]
+    branches: [dirtmc-integration-lab]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'crates/pumpkin-world/src/biome/cached_chunk_resolver.rs'
+      - 'integration-lab.patch'
+      - 'integration-lab-source.sha256'
+      - 'perlin_vertical_replay.rs'
+      - 'benchmark_pregen_full.py'
+      - 'compare_pregen_terrain.py'
+      - 'prepare_verification.py'
 
 permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-verification
+  group: dirtmc-integration-lab
   cancel-in-progress: false
 
 jobs:
-  verify:
+  integrated-candidate:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 140
     env:
       RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       RUSTFLAGS: -C target-cpu=x86-64-v3
-      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
     steps:
-      - name: Fetch the exact branch candidate and upstream base
+      - name: Fetch exact test payload and prepare two independent upstream trees
         shell: bash
         run: |
           set -euo pipefail
-          git init candidate
-          git -C candidate remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git -C candidate fetch --depth=1 origin "$GITHUB_SHA"
-          git -C candidate checkout --detach FETCH_HEAD
-          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          git init base
-          git -C base remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
-          git -C base fetch --depth=1 origin "$UPSTREAM_BASE"
-          git -C base checkout --detach FETCH_HEAD
-          test "$(git -C base rev-parse HEAD)" = "$UPSTREAM_BASE"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          cores = set()
+          for cpu in os.sched_getaffinity(0):
+              top = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
+              cores.add(tuple((top/name).read_text().strip() for name in ('physical_package_id', 'core_id')))
+          if len(cores) < 2:
+              raise SystemExit('Two distinct guest-reported cores are required')
+          ctl = Path('/sys/fs/cgroup/cpu.max')
+          if ctl.is_file():
+              quota, period = ctl.read_text().split()
+              if quota != 'max' and int(quota) < 2 * int(period):
+                  raise SystemExit('Reported CPU quota restricts the runner below two logical CPUs')
+          PY
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA" "$BENCHMARK_BASE"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C harness diff --exit-code "$BENCHMARK_BASE" "$GITHUB_SHA" -- benchmark_replay.py crates tools Cargo.lock Cargo.toml
+          sha256sum harness/integration-lab.patch harness/integration-lab-source.sha256 harness/perlin_vertical_replay.rs harness/benchmark_replay.py harness/benchmark_pregen_full.py harness/compare_pregen_terrain.py harness/prepare_verification.py
+          upstream=https://github.com/Pumpkin-MC/Pumpkin.git
+          current=$(git ls-remote "$upstream" refs/heads/master | cut -f1)
+          test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck the isolated candidate.\n' "$current" >&2; exit 1; }
+          for tree in base candidate; do
+            git init "$tree"
+            git -C "$tree" remote add origin "$upstream"
+            git -C "$tree" fetch --depth=1 origin "$UPSTREAM_BASE"
+            git -C "$tree" checkout --detach FETCH_HEAD
+            test "$(git -C "$tree" rev-parse HEAD)" = "$UPSTREAM_BASE"
+            git -C "$tree" submodule update --init --recursive --depth=1
+          done
+          git -C candidate apply --check "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+          git -C candidate apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+          git -C candidate diff --check
+          cut -d ' ' -f 3- harness/integration-lab-source.sha256 | LC_ALL=C sort > "$RUNNER_TEMP/integration-expected"
+          git -C candidate diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/integration-actual"
+          diff -u "$RUNNER_TEMP/integration-expected" "$RUNNER_TEMP/integration-actual"
+          (cd candidate && sha256sum -c ../harness/integration-lab-source.sha256)
+          git -C base diff --exit-code
           cmp base/Cargo.lock candidate/Cargo.lock
-          git -C base submodule update --init --recursive --depth=1
-          git -C candidate submodule update --init --recursive --depth=1
-      - name: Install the fixed Rust toolchain
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: Verify biome kernel and plugin API contracts
-        working-directory: candidate
+      - name: Compare every output bit from independently compiled Perlin kernels
+        shell: bash
         run: |
           set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-world preserves_interpolated_biomes_and_palette_order
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          for tree in base candidate; do
+            example="$tree/crates/pumpkin-util/examples/perlin_vertical_replay.rs"
+            mkdir -p "$(dirname "$example")"
+            cp harness/perlin_vertical_replay.rs "$example"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-replay-$tree"
+            test ! -e "$CARGO_TARGET_DIR"
+            (cd "$tree" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin-util --example perlin_vertical_replay)
+            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perlin_vertical_replay" "$RUNNER_TEMP/perlin-replay-$tree"
+            "$RUNNER_TEMP/perlin-replay-$tree" replay > "$RUNNER_TEMP/perlin-$tree.bin"
+            rm -- "$example"
+            (cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
+          done
+          if cmp -s "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-candidate"; then
+            echo 'Unexpected identical replay binaries.' >&2; exit 1
+          fi
+          sha256sum "$RUNNER_TEMP"/perlin-replay-{base,candidate} "$RUNNER_TEMP"/perlin-{base,candidate}.bin
+          test "$(wc -c < "$RUNNER_TEMP/perlin-base.bin")" = 6759680
+          cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-candidate.bin"
+          echo 'PERLIN_REPLAY=1689920 bit-identical f32 outputs (including untouched tail sentinels)'
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-util-tests"
+          (cd candidate && cargo +"$RUST_VERSION" test --locked -p pumpkin-util --lib -- --test-threads=1) \
+            | tee "$RUNNER_TEMP/perlin-util-tests.txt"
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/perlin-util-tests.txt"
+          (cd candidate && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
+      - name: Verify both farmland regressions, including the Java packet path
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib farmland_ -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/farmland-regressions.txt"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/farmland-regressions.txt"
+          grep -E '^test .*farmland_conversions_lift_only_overlapping_entities \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
+          grep -E '^test .*farmland_tools_follow_vanilla_offhand_priority \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
+      - name: Verify all three tripwire regressions with farmland present
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::redstone::tripwire::tests::tripwire_ -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -E '^test .*tripwire_recheck_uses_current_shape \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -E '^test .*tripwire_shears_wear \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -E '^test .*tripwire_shears_disarm_precedes_removal \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
+      - name: Verify the shulker regression on the assembled candidate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::entities::shulker_box::shulker_event_parity::shulker_same_tick_events_from_first_and_last_viewers -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/shulker-regression.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/shulker-regression.txt"
+          grep -E '^test .*shulker_same_tick_events_from_first_and_last_viewers \.\.\. ok$' "$RUNNER_TEMP/shulker-regression.txt"
+      - name: Verify the cushion regression on the assembled candidate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::cushion::cushion_sound_parity::cushion_get_up_only_on_live_audible_dismount -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/cushion-regression.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cushion-regression.txt"
+          grep -E '^test .*cushion_get_up_only_on_live_audible_dismount \.\.\. ok$' "$RUNNER_TEMP/cushion-regression.txt"
+      - name: Verify armor stand direct-fire parity on the assembled candidate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::armor_stand::armor_stand_fire_parity::armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/armor-stand-candidate.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/armor-stand-candidate.txt"
+          grep -E '^test .*armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold \.\.\. ok$' "$RUNNER_TEMP/armor-stand-candidate.txt"
+      - name: Verify painting wall-support parity on the assembled candidate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::painting::support_parity::periodic_painting_wall_support_matches_vanilla -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/painting-candidate.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/painting-candidate.txt"
+          grep -E '^test .*periodic_painting_wall_support_matches_vanilla \.\.\. ok$' "$RUNNER_TEMP/painting-candidate.txt"
+      - name: Verify live and orphan moving piston use on the assembled candidate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::piston::piston_extension::vanilla_moving_piston::use_removes_only_moving_piston_without_block_entity -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/orphan-moving-piston.txt"
+          grep -E '^test .*use_removes_only_moving_piston_without_block_entity \.\.\. ok$' "$RUNNER_TEMP/orphan-moving-piston.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/orphan-moving-piston.txt"
+      - name: Verify generated plugin API and dispatch coverage
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo +"$RUST_VERSION" run --locked -p pumpkin-codegen -- api check
           cargo +"$RUST_VERSION" test --locked -p pumpkin-api-compiler coverage::tests::dispatch_inventory
-      - name: Build both servers with the same release options
-        id: build_pair
+      - name: Independently build both release executables with identical options
         shell: bash
         run: |
           set -euo pipefail
-          hot_path=crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
-          if cmp -s "base/$hot_path" "candidate/$hot_path"; then
-            echo 'Expected biome candidate is absent; refusing comparison.' >&2
-            exit 1
-          fi
-          sha256sum "base/$hot_path" "candidate/$hot_path"
-          for source in base candidate; do
-            src_root="$GITHUB_WORKSPACE/$source"
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target-$source"
+          rustc +"$RUST_VERSION" -vV
+          for tree in base candidate; do
+            src_root="$GITHUB_WORKSPACE/$tree"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-target-$tree"
             test ! -e "$CARGO_TARGET_DIR"
-            messages="$RUNNER_TEMP/cargo-$source.jsonl"
+            messages="$RUNNER_TEMP/perlin-cargo-$tree.jsonl"
             if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
               --message-format=json-render-diagnostics) > "$messages"; then
               jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
               exit 1
             fi
             exe=$(jq -ers --arg manifest "$src_root/crates/pumpkin/Cargo.toml" '
-              map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
-                and .target.name == "pumpkin" and (.target.kind | index("bin"))
-                and .executable != null and .fresh == false))
-              | if length == 1 then .[0].executable else error("expected one freshly linked pumpkin executable") end
+              map(select(.reason=="compiler-artifact" and .manifest_path==$manifest
+                and .target.name=="pumpkin" and (.target.kind|index("bin"))
+                and .executable!=null and .fresh==false))
+              | if length==1 then .[0].executable else error("Expected one freshly linked executable") end
             ' "$messages")
             test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
             test -x "$exe"
-            install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$source"
-            sha256sum "$RUNNER_TEMP/pumpkin-$source"
-            # Preserve the binary outside the target directory; free disk before the second build.
+            install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$tree"
+            sha256sum "$RUNNER_TEMP/pumpkin-$tree"
             (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
           if cmp -s "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"; then
-            echo 'Release executables have identical content; no independent A/B run.' >&2
+            echo 'Identical release executables cannot show an independent source comparison.' >&2
             exit 1
           fi
-      - name: Run world GameTests against both builds
+      - name: Verify world GameTests against both exact release builds
         shell: bash
         working-directory: candidate
         run: |
           set -euo pipefail
-          status=0
-          for source in base candidate; do
-            rc=0
-            timeout 600s "$RUNNER_TEMP/pumpkin-$source" --tests \
-              --universe "$RUNNER_TEMP/gametest-$source" \
-              --report "$RUNNER_TEMP/gametest-$source.xml" \
-              --packs assets/tests/worldgen-datapacks || rc=$?
-            printf '%s GameTest exit=%s\n' "$source" "$rc"
-            if [ "$rc" != 0 ]; then status=1; fi
+          for tree in base candidate; do
+            timeout 600s "$RUNNER_TEMP/pumpkin-$tree" --tests \
+              --universe "$RUNNER_TEMP/perlin-gametest-$tree" \
+              --report "$RUNNER_TEMP/perlin-gametest-$tree.xml" \
+              --packs assets/tests/worldgen-datapacks
           done
           python3 - <<'PY'
           import os
           from pathlib import Path
-          import xml.etree.ElementTree as xml
-          temp = Path(os.environ['RUNNER_TEMP'])
-          inventories = {}
-          for source in ('base', 'candidate'):
-              report = temp / f'gametest-{source}.xml'
-              if not report.is_file():
-                  raise SystemExit(f'{source} did not complete a GameTest report')
-              suite = xml.parse(report).getroot()
-              cases = suite.findall('testcase')
-              if not cases or len(cases) != int(suite.attrib['tests']):
-                  raise SystemExit(f'{source} has an empty or incomplete GameTest report')
-              inventory = {c.attrib['name']: (c.attrib['required'], c.find('failure') is not None) for c in cases}
-              if len(inventory) != len(cases):
-                  raise SystemExit(f'{source} has duplicate GameTest names')
-              inventories[source] = inventory
-              print(f'{source}: {len(cases)} GameTests, {suite.attrib["failures"]} reported failures')
-          if inventories['candidate'] != inventories['base']:
-              raise SystemExit('Candidate and base GameTest inventories or outcomes differ')
+          from xml.etree import ElementTree as xml
+          cases = {}
+          for tree in ('base', 'candidate'):
+              p = Path(os.environ['RUNNER_TEMP']) / f'perlin-gametest-{tree}.xml'
+              root = xml.parse(p).getroot()
+              tests = root.findall('testcase')
+              cases[tree] = {(c.attrib['name'], c.attrib['required']) for c in tests}
+              if (len(cases[tree]) != 341 or len(tests) != int(root.attrib['tests'])
+                  or root.attrib['failures'] != '0' or any(c.find('failure') is not None for c in tests)):
+                  raise SystemExit(f'{tree} did not report all 341 expected cases with no failures')
+              print(f'{tree}: {len(tests)} GameTests, zero failures')
+          if cases['base'] != cases['candidate']:
+              raise SystemExit('Mismatched GameTest inventory')
           PY
-          exit "$status"
-      - name: Run the matched-build startup smoke benchmark
+      - name: Prepare release controls and verify persisted full chunks at matched CPU counts
+        working-directory: harness
         shell: bash
-        working-directory: candidate
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os
+          uname -srm
+          lscpu -e=CPU,CORE,SOCKET,ONLINE
+          if test -r /sys/fs/cgroup/cpu.max; then cat /sys/fs/cgroup/cpu.max; fi
+          out="$RUNNER_TEMP/perlin-matrix"
+          mkdir "$out"
+          python3 -m venv "$out/venv"
+          python="$out/venv/bin/python3"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: 'nbtlib==2.0.4' 'lz4==4.4.5' 'numpy==2.2.6'
+          "$python" prepare_verification.py "$out/assets" --pregen-only \
+            --base "$RUNNER_TEMP/pumpkin-base" --candidate "$RUNNER_TEMP/pumpkin-candidate"
+          sha256sum "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"
+          cat "$out/assets/builds.json"
+          for cpus in 1 2; do
+            "$python" benchmark_pregen_full.py "$out/assets/builds.json" "$out/pregen-$cpus" \
+              --cpus "$cpus" --repeat 4 --balanced --distinct-cores --discard-worlds
+          done
+          "$python" - "$out" <<'PY'
+          from itertools import pairwise
+          import json, sys
           from pathlib import Path
-          temp = Path(os.environ['RUNNER_TEMP'])
-          config = {label: {'engine': 'pumpkin', 'argv': [str(temp / f'pumpkin-{label}')]}
-                    for label in ('base', 'candidate')}
-          (temp / 'startup-builds.json').write_text(json.dumps(config))
+          from statistics import median
+          path = Path(sys.argv[1]); fields = ('pregen_save_s','process_tree_cpu_s','sampled_peak_rss_mib','region_file_bytes')
+          results = []
+          for count in (1, 2):
+              rows = json.loads((path / f'pregen-{count}/results.json').read_text())
+              labels = ['calcite','stock-pumpkin','upstream-base','candidate-integrated']
+              if len(rows) != 16 or any(row['states'] != {'minecraft:full': 1024} or len(row['cpus']) != count for row in rows):
+                  raise SystemExit('Incomplete or non-comparable pregeneration data')
+              edges = {pair for start in range(0,16,4) for pair in pairwise(row['label'] for row in rows[start:start+4])}
+              if edges != {(a,b) for a in labels for b in labels if a!=b}:
+                  raise SystemExit('Unbalanced treatment order')
+              for label in labels:
+                  subset = [r for r in rows if r['label'] == label]
+                  if sorted(r['trial'] for r in subset) != [0,1,2,3]:
+                      raise SystemExit(f'Missing trial for {label}')
+                  result = {'guest_cores':count,'label':label,'valid_trials':4,'full_targets_per_trial':1024}
+                  for field in fields:
+                      v = [r[field] for r in subset]
+                      result[field] = {'median':median(v),'min':min(v),'max':max(v)}
+                  results.append(result)
+              upstream = [r['pregen_save_s'] for r in rows if r['label']=='upstream-base']
+              candidate = [r['pregen_save_s'] for r in rows if r['label']=='candidate-integrated']
+              results.append({'guest_cores':count,'paired_base_over_integrated_ratios':[a/b for a,b in zip(upstream,candidate,strict=True)]})
+          print('INTEGRATION_FOUR_WAY_FULL_PREGEN=' + json.dumps(results,separators=(',',':')))
           PY
-          python3 benchmark_replay.py boot "$RUNNER_TEMP/startup-builds.json" \
-            "$RUNNER_TEMP/startup-benchmark" --repeat 5 --cpus 1
-          cat "$RUNNER_TEMP/startup-benchmark/results.json"
-      - name: Run the four-build benchmark matrix
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          bash run_benchmark_matrix.sh "$RUNNER_TEMP/dirtmc-matrix" \
-            "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"
-      - name: Display measured results on the run page
-        if: ${{ !cancelled() && steps.build_pair.outcome == 'success' }}
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          if test -s "$RUNNER_TEMP/dirtmc-matrix/swarm-100/results.json"; then
-            printf '```text\n' >> "$GITHUB_STEP_SUMMARY"
-            status=0
-            python3 benchmark_summary.py "$RUNNER_TEMP/dirtmc-matrix" >> "$GITHUB_STEP_SUMMARY" || status=$?
-            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
-            exit "$status"
-          fi
-      # No deployments, artifact publication, release jobs, secrets, or write tokens.
+      # No releases, deploys, artifact uploads, secrets, or write permissions.
