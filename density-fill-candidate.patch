@@ -1,0 +1,126 @@
+--- a/crates/pumpkin-world/src/generation/noise/router/chunk_density_function.rs
++++ b/crates/pumpkin-world/src/generation/noise/router/chunk_density_function.rs
+@@ -228,6 +228,80 @@
+         volume: &DensityVolume,
+         cell_volume: &DensityVolume,
+         cell: [usize; 3],
++        v: [f32; 8],
++    ) {
++        #[cfg(target_arch = "x86_64")]
++        {
++            let cell_out_x = cell_volume.block_x(cell[0]) - volume.min_block_x;
++            let cell_out_y = cell_volume.block_y(cell[1]) - volume.min_block_y;
++            let cell_out_z = cell_volume.block_z(cell[2]) - volume.min_block_z;
++            if self.cell_size_xz == 4
++                && self.cell_size_y == 8
++                && cell_out_x >= 0
++                && cell_out_x + 4 <= volume.size_x as i32
++                && cell_out_y >= 0
++                && cell_out_y + 8 <= volume.size_y as i32
++                && cell_out_z >= 0
++                && cell_out_z + 4 <= volume.size_z as i32
++                && v.iter().all(|n| n.abs() <= f32::MAX / 8.0)
++            {
++                let [v000, v100, v010, v110, v001, v101, v011, v111] = v;
++                use std::arch::x86_64::*;
++                // SAFETY: SSE is part of the x86-64 baseline. Each unaligned store uses
++                // a checked four-element slice in this exclusive output buffer.
++                // The lanes change storage order only; operations and rounding match scalar.
++                // The finite corner bound also rules out overflow in interpolation.
++                unsafe {
++                    let fractions = _mm_setr_ps(0., 0.25, 0.5, 0.75);
++                    let zero = _mm_setzero_ps();
++                    let y_inv = _mm_set1_ps(self.cell_size_y_inv);
++                    // Transpose four successive Y samples back to the X-major columns.
++                    for z in 0..4 {
++                        let az = z as f32 * self.cell_size_xz_inv;
++                        let a00 = lerp(az, v000, v001);
++                        let a10 = lerp(az, v100, v101);
++                        let a01 = lerp(az, v010, v011);
++                        let a11 = lerp(az, v110, v111);
++                        let row0 = _mm_add_ps(
++                            _mm_set1_ps(a00),
++                            _mm_mul_ps(fractions, _mm_set1_ps(a10 - a00)),
++                        );
++                        let row1 = _mm_add_ps(
++                            _mm_set1_ps(a01),
++                            _mm_mul_ps(fractions, _mm_set1_ps(a11 - a01)),
++                        );
++                        let step = _mm_mul_ps(_mm_sub_ps(row1, row0), y_inv);
++                        let mut value = _mm_add_ps(row0, _mm_mul_ps(step, zero));
++                        for y in [0, 4] {
++                            let mut q0 = value;
++                            let mut q1 = _mm_add_ps(q0, step);
++                            let mut q2 = _mm_add_ps(q1, step);
++                            let mut q3 = _mm_add_ps(q2, step);
++                            value = _mm_add_ps(q3, step);
++                            _MM_TRANSPOSE4_PS(&mut q0, &mut q1, &mut q2, &mut q3);
++                            for (x, q) in [q0, q1, q2, q3].into_iter().enumerate() {
++                                let i = volume.index_unchecked(
++                                    cell_out_x as usize + x,
++                                    (cell_out_y + y) as usize,
++                                    (cell_out_z + z) as usize,
++                                );
++                                _mm_storeu_ps(buffer[i..i + 4].as_mut_ptr(), q);
++                            }
++                        }
++                    }
++                }
++                return;
++            }
++        }
++        self.fill_cell_scalar(buffer, volume, cell_volume, cell, v);
++    }
++
++    fn fill_cell_scalar(
++        &self,
++        buffer: &mut [f32],
++        volume: &DensityVolume,
++        cell_volume: &DensityVolume,
++        cell: [usize; 3],
+         [v000, v100, v010, v110, v001, v101, v011, v111]: [f32; 8],
+     ) {
+         let cell_out_x = cell_volume.block_x(cell[0]) - volume.min_block_x;
+@@ -255,9 +329,39 @@
+                 let value_step = (v_1 - v_0) * self.cell_size_y_inv;
+                 let mut value = v_0 + value_step * y0 as f32;
+                 let start = volume.index_unchecked(out_x, (cell_out_y + y0) as usize, out_z);
+-                for slot in &mut buffer[start..start + (y1 - y0 + 1) as usize] {
+-                    *slot = value;
+-                    value += value_step;
++                match &mut buffer[start..start + (y1 - y0 + 1) as usize] {
++                    [a, b, c, d, e, f, g, h] => {
++                        *a = value;
++                        value += value_step;
++                        *b = value;
++                        value += value_step;
++                        *c = value;
++                        value += value_step;
++                        *d = value;
++                        value += value_step;
++                        *e = value;
++                        value += value_step;
++                        *f = value;
++                        value += value_step;
++                        *g = value;
++                        value += value_step;
++                        *h = value;
++                    }
++                    [a, b, c, d] => {
++                        *a = value;
++                        value += value_step;
++                        *b = value;
++                        value += value_step;
++                        *c = value;
++                        value += value_step;
++                        *d = value;
++                    }
++                    dst => {
++                        for slot in dst {
++                            *slot = value;
++                            value += value_step;
++                        }
++                    }
+                 }
+             }
+         }
