@@ -1,169 +1,177 @@
-name: DirtMC verification
+name: DirtMC six-candidate parity integration
 
 on:
   push:
-    branches: [deepslate-benchmarks]
+    branches: [dirtmc-parity-six-validation]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'crates/pumpkin-world/src/biome/cached_chunk_resolver.rs'
 
 permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-verification
+  group: dirtmc-parity-six-validation-compatibility
   cancel-in-progress: false
 
 jobs:
-  verify:
+  compatibility:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 100
     env:
       RUST_VERSION: '1.101.0'
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       RUSTFLAGS: -C target-cpu=x86-64-v3
-      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
+      CANDIDATE_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
     steps:
-      - name: Fetch the exact branch candidate and upstream base
+      - name: Verify the exact ten tested source files on a clean base
         shell: bash
         run: |
           set -euo pipefail
           git init candidate
           git -C candidate remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git -C candidate fetch --depth=1 origin "$GITHUB_SHA"
-          git -C candidate checkout --detach FETCH_HEAD
+          git -C candidate fetch --depth=1 origin "$GITHUB_SHA" "$CANDIDATE_BASE"
+          git -C candidate checkout --detach "$GITHUB_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          git init base
-          git -C base remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
-          git -C base fetch --depth=1 origin "$UPSTREAM_BASE"
-          git -C base checkout --detach FETCH_HEAD
-          test "$(git -C base rev-parse HEAD)" = "$UPSTREAM_BASE"
-          cmp base/Cargo.lock candidate/Cargo.lock
-          git -C base submodule update --init --recursive --depth=1
+          git -C candidate diff --exit-code "$CANDIDATE_BASE" "$GITHUB_SHA" -- crates Cargo.toml Cargo.lock assets
           git -C candidate submodule update --init --recursive --depth=1
+          git -C candidate log -1 --format='%H %s'
+          cd candidate
+          sha256sum all-six-candidates.patch
+          git apply --check all-six-candidates.patch
+          git apply all-six-candidates.patch
+          git diff --check
+          git diff --name-only > "$RUNNER_TEMP/actual-source-paths.txt"
+          diff -u "$RUNNER_TEMP/actual-source-paths.txt" - <<'PATHS'
+          crates/pumpkin-core/src/block/blocks/dirt_path.rs
+          crates/pumpkin-core/src/block/blocks/farmland.rs
+          crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+          crates/pumpkin-core/src/block/entities/shulker_box.rs
+          crates/pumpkin-core/src/entity/decoration/armor_stand.rs
+          crates/pumpkin-core/src/entity/decoration/cushion.rs
+          crates/pumpkin-core/src/entity/decoration/painting.rs
+          crates/pumpkin-core/src/entity/player.rs
+          crates/pumpkin-core/src/net/java/play/use_item_on.rs
+          crates/pumpkin-core/src/world/mod.rs
+          PATHS
+          sha256sum -c <<'DIGESTS'
+          9c351fcc10425ee3f69ce600f4cc8535e8d2222964602334ecd49650bffff320  crates/pumpkin-core/src/block/blocks/dirt_path.rs
+          08551fd37fac0c7622d18377ddc050cd7e350fa2ed3863a1344b1c918b21f7a1  crates/pumpkin-core/src/block/blocks/farmland.rs
+          6fb5f97b19659cd41af1be3840e62afbe74537662f76299f55b3fae31178c4de  crates/pumpkin-core/src/block/blocks/redstone/tripwire.rs
+          03a65a07d2929d73e2c520695c12a1a1d5585ba0ef641cbfb7bda2cd160d2f64  crates/pumpkin-core/src/block/entities/shulker_box.rs
+          30be74fa9be60f65ddad0fbcd3ba164aab63abb98a701006ac45ee5afc824fd9  crates/pumpkin-core/src/entity/decoration/armor_stand.rs
+          76215803cc754de1dec5f58bb12dadf4de723d98aecfe0c6d45560e663f76eda  crates/pumpkin-core/src/entity/decoration/cushion.rs
+          192f3da0051740cdc6346032f076e04f9e0df9997d0c69772a702fd70c48ae92  crates/pumpkin-core/src/entity/decoration/painting.rs
+          9c789eb859106a6a9cc5d51593f10475a1345910ad8cdc50f2372b70a3b5c60b  crates/pumpkin-core/src/entity/player.rs
+          93cf5c049176c9ff3ce647f1cc4f93735cf370932d63def54b76d9aa3ae3d4f4  crates/pumpkin-core/src/net/java/play/use_item_on.rs
+          03d8e6880d9351e90c0edf00145c1bdb8065100ff250d4b6e19677fac8312097  crates/pumpkin-core/src/world/mod.rs
+          DIGESTS
       - name: Install the fixed Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: Verify biome kernel and plugin API contracts
+      - name: Verify both farmland regressions, including the Java packet path
         working-directory: candidate
+        shell: bash
         run: |
           set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-world preserves_interpolated_biomes_and_palette_order
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib farmland_ -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/farmland-regressions.txt"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/farmland-regressions.txt"
+          grep -E '^test .*farmland_conversions_lift_only_overlapping_entities \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
+          grep -E '^test .*farmland_tools_follow_vanilla_offhand_priority \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
+      - name: Verify all three tripwire regressions with farmland present
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::redstone::tripwire::tests::tripwire_ -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -E '^test .*tripwire_recheck_uses_current_shape \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -E '^test .*tripwire_shears_wear \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
+          grep -E '^test .*tripwire_shears_disarm_precedes_removal \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
+      - name: Verify the shulker regression with the other candidates present
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::entities::shulker_box::shulker_event_parity::shulker_same_tick_events_from_first_and_last_viewers -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/shulker-regression.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/shulker-regression.txt"
+          grep -E '^test .*shulker_same_tick_events_from_first_and_last_viewers \.\.\. ok$' "$RUNNER_TEMP/shulker-regression.txt"
+      - name: Verify the cushion regression with the other candidates present
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::cushion::cushion_sound_parity::cushion_get_up_only_on_live_audible_dismount -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/cushion-regression.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cushion-regression.txt"
+          grep -E '^test .*cushion_get_up_only_on_live_audible_dismount \.\.\. ok$' "$RUNNER_TEMP/cushion-regression.txt"
+      - name: Verify armor stand direct-fire parity with the other candidates present
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::armor_stand::armor_stand_fire_parity::armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/armor-stand-candidate.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/armor-stand-candidate.txt"
+          grep -E '^test .*armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold \.\.\. ok$' "$RUNNER_TEMP/armor-stand-candidate.txt"
+      - name: Verify painting wall-support parity with the other candidates present
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::painting::support_parity::periodic_painting_wall_support_matches_vanilla -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/painting-candidate.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/painting-candidate.txt"
+          grep -E '^test .*periodic_painting_wall_support_matches_vanilla \.\.\. ok$' "$RUNNER_TEMP/painting-candidate.txt"
+      - name: Verify generated plugin API and dispatch coverage
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo +"$RUST_VERSION" run --locked -p pumpkin-codegen -- api check
           cargo +"$RUST_VERSION" test --locked -p pumpkin-api-compiler coverage::tests::dispatch_inventory
-      - name: Build both servers with the same release options
-        id: build_pair
+      - name: Build the exact candidate release and run its normal full world GameTest suite
+        working-directory: candidate
         shell: bash
         run: |
           set -euo pipefail
-          hot_path=crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
-          if cmp -s "base/$hot_path" "candidate/$hot_path"; then
-            echo 'Expected biome candidate is absent; refusing comparison.' >&2
+          # The earlier four-way benchmark used these same release settings and feature defaults.
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/parity-six-combined-release-target"
+          test ! -e "$CARGO_TARGET_DIR"
+          messages="$RUNNER_TEMP/parity-six-combined-release-build.jsonl"
+          if ! cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
+            --message-format=json-render-diagnostics > "$messages"; then
+            jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
             exit 1
           fi
-          sha256sum "base/$hot_path" "candidate/$hot_path"
-          for source in base candidate; do
-            src_root="$GITHUB_WORKSPACE/$source"
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target-$source"
-            test ! -e "$CARGO_TARGET_DIR"
-            messages="$RUNNER_TEMP/cargo-$source.jsonl"
-            if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
-              --message-format=json-render-diagnostics) > "$messages"; then
-              jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
-              exit 1
-            fi
-            exe=$(jq -ers --arg manifest "$src_root/crates/pumpkin/Cargo.toml" '
-              map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
-                and .target.name == "pumpkin" and (.target.kind | index("bin"))
-                and .executable != null and .fresh == false))
-              | if length == 1 then .[0].executable else error("expected one freshly linked pumpkin executable") end
-            ' "$messages")
-            test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
-            test -x "$exe"
-            install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$source"
-            sha256sum "$RUNNER_TEMP/pumpkin-$source"
-            # Preserve the binary outside the target directory; free disk before the second build.
-            (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
-          done
-          if cmp -s "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"; then
-            echo 'Release executables have identical content; no independent A/B run.' >&2
-            exit 1
-          fi
-      - name: Run world GameTests against both builds
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          status=0
-          for source in base candidate; do
-            rc=0
-            timeout 600s "$RUNNER_TEMP/pumpkin-$source" --tests \
-              --universe "$RUNNER_TEMP/gametest-$source" \
-              --report "$RUNNER_TEMP/gametest-$source.xml" \
-              --packs assets/tests/worldgen-datapacks || rc=$?
-            printf '%s GameTest exit=%s\n' "$source" "$rc"
-            if [ "$rc" != 0 ]; then status=1; fi
-          done
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          import xml.etree.ElementTree as xml
-          temp = Path(os.environ['RUNNER_TEMP'])
-          inventories = {}
-          for source in ('base', 'candidate'):
-              report = temp / f'gametest-{source}.xml'
-              if not report.is_file():
-                  raise SystemExit(f'{source} did not complete a GameTest report')
-              suite = xml.parse(report).getroot()
-              cases = suite.findall('testcase')
-              if not cases or len(cases) != int(suite.attrib['tests']):
-                  raise SystemExit(f'{source} has an empty or incomplete GameTest report')
-              inventory = {c.attrib['name']: (c.attrib['required'], c.find('failure') is not None) for c in cases}
-              if len(inventory) != len(cases):
-                  raise SystemExit(f'{source} has duplicate GameTest names')
-              inventories[source] = inventory
-              print(f'{source}: {len(cases)} GameTests, {suite.attrib["failures"]} reported failures')
-          if inventories['candidate'] != inventories['base']:
-              raise SystemExit('Candidate and base GameTest inventories or outcomes differ')
+          exe=$(jq -ers --arg manifest "$PWD/crates/pumpkin/Cargo.toml" '
+            map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
+              and .target.name == "pumpkin" and (.target.kind | index("bin"))
+              and .executable != null and .fresh == false))
+            | if length == 1 then .[0].executable else error("expected one freshly linked pumpkin executable") end
+          ' "$messages")
+          test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
+          test -x "$exe"
+          sha256sum "$exe"
+          report="$RUNNER_TEMP/parity-six-combined-world-gametests.xml"
+          timeout 600s "$exe" --tests --universe "$RUNNER_TEMP/parity-six-combined-world-tests" \
+            --report "$report" --packs assets/tests/worldgen-datapacks
+          python3 - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          cases = root.findall('testcase')
+          names = {t.attrib['name'] for t in cases}
+          failures = [t.attrib['name'] for t in cases if t.find('failure') is not None]
+          assert int(root.attrib['tests']) == len(names) == len(cases) == 341, root.attrib
+          assert int(root.attrib['failures']) == len(failures) == 0, failures
+          print(f'World GameTests: {len(cases)}, {len(failures)} failures')
           PY
-          exit "$status"
-      - name: Run the matched-build startup smoke benchmark
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          temp = Path(os.environ['RUNNER_TEMP'])
-          config = {label: {'engine': 'pumpkin', 'argv': [str(temp / f'pumpkin-{label}')]}
-                    for label in ('base', 'candidate')}
-          (temp / 'startup-builds.json').write_text(json.dumps(config))
-          PY
-          python3 benchmark_replay.py boot "$RUNNER_TEMP/startup-builds.json" \
-            "$RUNNER_TEMP/startup-benchmark" --repeat 5 --cpus 1
-          cat "$RUNNER_TEMP/startup-benchmark/results.json"
-      - name: Run the four-build benchmark matrix
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          bash run_benchmark_matrix.sh "$RUNNER_TEMP/dirtmc-matrix" \
-            "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"
-      - name: Display measured results on the run page
-        if: ${{ !cancelled() && steps.build_pair.outcome == 'success' }}
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          if test -s "$RUNNER_TEMP/dirtmc-matrix/swarm-100/results.json"; then
-            printf '```text\n' >> "$GITHUB_STEP_SUMMARY"
-            status=0
-            python3 benchmark_summary.py "$RUNNER_TEMP/dirtmc-matrix" >> "$GITHUB_STEP_SUMMARY" || status=$?
-            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
-            exit "$status"
-          fi
-      # No deployments, artifact publication, release jobs, secrets, or write tokens.
+      # No deployments, artifact publication, releases, secrets or write tokens.
