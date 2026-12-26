@@ -1,0 +1,93 @@
+diff --git a/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs b/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs
+--- a/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs
++++ b/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs
+@@ -33,3 +33,89 @@
+         false
+     }
+ }
++
++#[cfg(test)]
++mod vanilla_moving_piston {
++    use std::sync::Arc;
++
++    use pumpkin_data::{Block, BlockDirection, dimension::Dimension};
++    use pumpkin_nbt::compound::NbtCompound;
++    use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
++    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++
++    use crate::{
++        block::{
++            BlockHitResult,
++            entities::{BlockEntity, piston::PistonBlockEntity},
++        },
++        entity::ai::test_support,
++    };
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn use_removes_only_moving_piston_without_block_entity()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        world
++            .level
++            .loaded_chunks
++            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
++        let orphan = BlockPos::new(5, 64, 5);
++        let live = BlockPos::new(9, 64, 5);
++        let pending = BlockPos::new(5, 64, 9);
++        for pos in [orphan, live, pending] {
++            world.set_block_state(
++                &pos,
++                Block::MOVING_PISTON.default_state.id,
++                BlockFlags::NOTIFY_LISTENERS,
++            );
++        }
++        world.add_block_entity(Arc::new(PistonBlockEntity::new(
++            live,
++            Block::STONE.default_state,
++            BlockDirection::North,
++            true,
++            false,
++        )));
++        let mut saved = NbtCompound::new();
++        PistonBlockEntity::new(
++            pending,
++            Block::STONE.default_state,
++            BlockDirection::North,
++            true,
++            false,
++        )
++        .write_nbt(&mut saved);
++        saved.put_string("id", PistonBlockEntity::ID.into());
++        saved.put_int("x", pending.0.x);
++        saved.put_int("y", pending.0.y);
++        saved.put_int("z", pending.0.z);
++        world.add_block_entity_nbt(pending, &saved);
++        assert!(world.get_block_entity(&orphan).is_none());
++        assert!(world.get_block_entity(&live).is_some());
++        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "PistonParity")?;
++        let hit = BlockHitResult {
++            face: &BlockDirection::Up,
++            cursor_pos: &Vector3::new(0.5, 1.0, 0.5),
++        };
++        let use_at = |pos| {
++            server
++                .block_registry
++                .on_use(&Block::MOVING_PISTON, &player, pos, &hit, &server, &world)
++        };
++        assert!(!use_at(&live).consumes_action());
++        assert_eq!(world.get_block(&live), &Block::MOVING_PISTON);
++        assert!(world.get_block_entity(&live).is_some());
++        assert!(!use_at(&pending).consumes_action());
++        assert_eq!(world.get_block(&pending), &Block::MOVING_PISTON);
++        assert!(world.get_block_entity(&pending).is_some());
++        assert!(
++            use_at(&orphan).consumes_action(),
++            "using an orphan moving piston must consume the interaction"
++        );
++        assert_eq!(world.get_block(&orphan), &Block::AIR);
++        server.shutdown().await;
++        Ok(())
++    }
++}

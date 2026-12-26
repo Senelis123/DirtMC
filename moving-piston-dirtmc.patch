@@ -1,0 +1,190 @@
+diff --git a/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs b/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs
+index 6e66d8a1..2a9c8db0 100644
+--- a/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs
++++ b/crates/pumpkin-core/src/block/blocks/piston/piston_extension.rs
+@@ -2,7 +2,9 @@ use pumpkin_data::{Block, BlockState, FacingExt};
+ use pumpkin_macros::pumpkin_block;
+ use pumpkin_world::world::BlockFlags;
+ 
+-use crate::block::{BlockBehaviour, BrokenArgs, PathComputationType};
++use crate::block::{
++    BlockBehaviour, BrokenArgs, NormalUseArgs, PathComputationType, registry::BlockActionResult,
++};
+ 
+ use super::piston::PistonProps;
+ 
+@@ -12,6 +14,14 @@ pub(crate) type MovingPistonProps = pumpkin_data::block_properties::MovingPiston
+ pub struct PistonExtensionBlock;
+ 
+ impl BlockBehaviour for PistonExtensionBlock {
++    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
++        if args.world.remove_orphan_moving_piston(args.position) {
++            BlockActionResult::Consume
++        } else {
++            BlockActionResult::Pass
++        }
++    }
++
+     fn broken(&self, args: BrokenArgs<'_>) {
+         {
+             let props = MovingPistonProps::from_state_id(args.state.id);
+@@ -33,3 +43,89 @@ impl BlockBehaviour for PistonExtensionBlock {
+         false
+     }
+ }
++
++#[cfg(test)]
++mod vanilla_moving_piston {
++    use std::sync::Arc;
++
++    use pumpkin_data::{Block, BlockDirection, dimension::Dimension};
++    use pumpkin_nbt::compound::NbtCompound;
++    use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
++    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++
++    use crate::{
++        block::{
++            BlockHitResult,
++            entities::{BlockEntity, piston::PistonBlockEntity},
++        },
++        entity::ai::test_support,
++    };
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn use_removes_only_moving_piston_without_block_entity()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        world
++            .level
++            .loaded_chunks
++            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
++        let orphan = BlockPos::new(5, 64, 5);
++        let live = BlockPos::new(9, 64, 5);
++        let pending = BlockPos::new(5, 64, 9);
++        for pos in [orphan, live, pending] {
++            world.set_block_state(
++                &pos,
++                Block::MOVING_PISTON.default_state.id,
++                BlockFlags::NOTIFY_LISTENERS,
++            );
++        }
++        world.add_block_entity(Arc::new(PistonBlockEntity::new(
++            live,
++            Block::STONE.default_state,
++            BlockDirection::North,
++            true,
++            false,
++        )));
++        let mut saved = NbtCompound::new();
++        PistonBlockEntity::new(
++            pending,
++            Block::STONE.default_state,
++            BlockDirection::North,
++            true,
++            false,
++        )
++        .write_nbt(&mut saved);
++        saved.put_string("id", PistonBlockEntity::ID.into());
++        saved.put_int("x", pending.0.x);
++        saved.put_int("y", pending.0.y);
++        saved.put_int("z", pending.0.z);
++        world.add_block_entity_nbt(pending, &saved);
++        assert!(world.get_block_entity(&orphan).is_none());
++        assert!(world.get_block_entity(&live).is_some());
++        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "PistonParity")?;
++        let hit = BlockHitResult {
++            face: &BlockDirection::Up,
++            cursor_pos: &Vector3::new(0.5, 1.0, 0.5),
++        };
++        let use_at = |pos| {
++            server
++                .block_registry
++                .on_use(&Block::MOVING_PISTON, &player, pos, &hit, &server, &world)
++        };
++        assert!(!use_at(&live).consumes_action());
++        assert_eq!(world.get_block(&live), &Block::MOVING_PISTON);
++        assert!(world.get_block_entity(&live).is_some());
++        assert!(!use_at(&pending).consumes_action());
++        assert_eq!(world.get_block(&pending), &Block::MOVING_PISTON);
++        assert!(world.get_block_entity(&pending).is_some());
++        assert!(
++            use_at(&orphan).consumes_action(),
++            "using an orphan moving piston must consume the interaction"
++        );
++        assert_eq!(world.get_block(&orphan), &Block::AIR);
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 2248d663..5390c207 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -5045,6 +5045,27 @@ impl World {
+             .is_some()
+     }
+ 
++    /// Clears the ghost block left when a moving piston has no block entity.
++    pub(crate) fn remove_orphan_moving_piston(self: &Arc<Self>, position: &BlockPos) -> bool {
++        let Some(state) = self
++            .get_block_state_id_if_loaded(position)
++            .filter(|id| id.to_block() == &Block::MOVING_PISTON)
++        else {
++            return false;
++        };
++        let replacement = Fluid::fluid_state_of(state).1.block_state_id;
++        let Some(change) = self.write_block_state_checked(
++            position,
++            replacement,
++            |id| id == state,
++            |live, has_pending| live.is_none() && !has_pending,
++        ) else {
++            return false;
++        };
++        self.on_block_state_set(position, change, replacement, BlockFlags::NOTIFY_ALL);
++        true
++    }
++
+     /// Writes the state into the loaded chunk
+     fn write_block_state_if(
+         &self,
+@@ -5052,7 +5073,7 @@ impl World {
+         block_state_id: BlockStateId,
+         condition: impl FnOnce(BlockStateId) -> bool,
+     ) -> Option<BlockChange> {
+-        self.write_block_state_checked(position, block_state_id, condition, |_| true)
++        self.write_block_state_checked(position, block_state_id, condition, |_, _| true)
+     }
+ 
+     fn write_block_state_checked(
+@@ -5060,7 +5081,7 @@ impl World {
+         position: &BlockPos,
+         block_state_id: BlockStateId,
+         condition: impl FnOnce(BlockStateId) -> bool,
+-        matches_heart: impl Fn(Option<&Arc<dyn BlockEntity>>) -> bool,
++        matches_entity: impl Fn(Option<&Arc<dyn BlockEntity>>, bool) -> bool,
+     ) -> Option<BlockChange> {
+         let (chunk_coordinate, relative) = position.chunk_and_chunk_relative_position();
+         self.level
+@@ -5093,8 +5114,9 @@ impl World {
+                                 .lock()
+                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                             let mut live = self.block_entities.get_mut(&chunk_coordinate);
+-                            if !matches_heart(
++                            if !matches_entity(
+                                 live.as_ref().and_then(|entities| entities.get(position)),
++                                pending.contains_key(position),
+                             ) {
+                                 return false;
+                             }
+@@ -5595,7 +5617,7 @@ impl World {
+             position,
+             replacement,
+             |id| id == expected,
+-            |live| match (heart, live) {
++            |live, _| match (heart, live) {
+                 (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+                 (None, None) => true,
+                 _ => false,
