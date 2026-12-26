@@ -1,0 +1,109 @@
+diff --git a/crates/pumpkin-core/src/block/entities/vault.rs b/crates/pumpkin-core/src/block/entities/vault.rs
+index d1e86d7d..1da1fa25 100644
+--- a/crates/pumpkin-core/src/block/entities/vault.rs
++++ b/crates/pumpkin-core/src/block/entities/vault.rs
+@@ -520,3 +520,104 @@ mod tests {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod vanilla_vault_snapshot {
++    use super::*;
++    use crate::{entity::ai::test_support, test_support::TestWorld};
++    use pumpkin_data::item::Item;
++    use pumpkin_nbt::tag::NbtTag;
++    use pumpkin_world::chunk::ChunkData;
++    use uuid::Uuid;
++
++    #[tokio::test]
++    async fn vault_resumes_saved_ejection_in_vanilla_order() -> Result<(), &'static str> {
++        let world = TestWorld::new();
++        let pos = BlockPos::new(6, 64, 6);
++        let chunk = pos.chunk_position();
++        world
++            .level
++            .loaded_chunks
++            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        test_support::load_entities(&world, chunk);
++        let mut props = VaultLikeProperties::default(&Block::VAULT);
++        props.vault_state = VaultState::Ejecting;
++        world.set_block_state(
++            &pos,
++            props.to_state_id(&Block::VAULT),
++            BlockFlags::NOTIFY_ALL,
++        );
++
++        let rewarded = [Uuid::from_u128(7), Uuid::from_u128(8)];
++        let mut data = NbtCompound::new();
++        data.put_list(
++            "rewarded_players",
++            rewarded.into_iter().map(NbtTag::uuid).collect(),
++        );
++        data.put_long("state_updating_resumes_at", 8);
++        let items = [
++            ItemStack::new(2, &Item::EMERALD),
++            ItemStack::new(1, &Item::DIAMOND),
++        ];
++        data.put_list(
++            "items_to_eject",
++            items
++                .iter()
++                .filter_map(ItemStack::to_nbt)
++                .map(NbtTag::Compound)
++                .collect(),
++        );
++        data.put_int("total_ejections_needed", 2);
++        let mut persisted = NbtCompound::new();
++        persisted.put_compound("server_data", data);
++        assert_eq!(world.load_block_entity_nbt(pos, &persisted), Some(true));
++        let live = world
++            .get_block_entity(&pos)
++            .ok_or("vault block entity missing")?;
++        let vault = live
++            .as_any()
++            .downcast_ref::<VaultBlockEntity>()
++            .ok_or("wrong block entity")?;
++        assert!(vault.is_ticking());
++        assert_eq!(vault.data().rewarded_players, rewarded);
++        assert!(
++            !vault
++                .chunk_data_nbt()
++                .ok_or("missing shared data")?
++                .has("server_data")
++        );
++
++        let snapshot = || {
++            let mut nbt = NbtCompound::new();
++            vault.write_nbt(&mut nbt);
++            VaultData::from_nbt(&nbt)
++        };
++        let tick = |now| {
++            world
++                .level_time
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .load_from(0, now);
++            vault.tick(&world);
++            snapshot()
++        };
++        let initial = snapshot();
++        assert_eq!(initial.items_to_eject.len(), 2);
++        assert_eq!(initial.items_to_eject[0].item.id, Item::EMERALD.id);
++        assert_eq!(initial.items_to_eject[0].item_count, 2);
++        assert_eq!(initial.items_to_eject[1].item.id, Item::DIAMOND.id);
++        assert_eq!(initial.state_updating_resumes_at, 8);
++        assert_eq!(tick(6).items_to_eject.len(), 2);
++        let first = tick(8);
++        assert_eq!(first.items_to_eject.len(), 1);
++        assert_eq!(first.items_to_eject[0].item.id, Item::EMERALD.id);
++        assert_eq!(tick(26).items_to_eject.len(), 1);
++        assert!(tick(28).items_to_eject.is_empty());
++        let state =
++            || VaultLikeProperties::from_state_id(world.get_block_state_id(&pos)).vault_state;
++        assert!(state() == VaultState::Ejecting);
++        assert_eq!(tick(48).rewarded_players, rewarded);
++        assert!(state() == VaultState::Inactive);
++        Ok(())
++    }
++}
