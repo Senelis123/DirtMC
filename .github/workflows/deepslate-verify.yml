@@ -59,12 +59,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target"
+          hot_path=crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
+          if cmp -s "base/$hot_path" "candidate/$hot_path"; then
+            echo 'Expected biome candidate is absent; refusing comparison.' >&2
+            exit 1
+          fi
+          sha256sum "base/$hot_path" "candidate/$hot_path"
           for source in base candidate; do
-            (cd "$source" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin)
-            install -m 0755 "$CARGO_TARGET_DIR/release/pumpkin" "$RUNNER_TEMP/pumpkin-$source"
+            src_root="$GITHUB_WORKSPACE/$source"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target-$source"
+            test ! -e "$CARGO_TARGET_DIR"
+            messages="$RUNNER_TEMP/cargo-$source.jsonl"
+            if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
+              --message-format=json-render-diagnostics) > "$messages"; then
+              jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
+              exit 1
+            fi
+            exe=$(jq -ers --arg manifest "$src_root/crates/pumpkin/Cargo.toml" '
+              map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
+                and .target.name == "pumpkin" and (.target.kind | index("bin"))
+                and .executable != null and .fresh == false))
+              | if length == 1 then .[0].executable else error("expected one freshly linked pumpkin executable") end
+            ' "$messages")
+            test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
+            test -x "$exe"
+            install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$source"
             sha256sum "$RUNNER_TEMP/pumpkin-$source"
+            # Preserve the binary outside the target directory; free disk before the second build.
+            (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
+          if cmp -s "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"; then
+            echo 'Release executables have identical content; no independent A/B run.' >&2
+            exit 1
+          fi
       - name: Run world GameTests against both builds
         shell: bash
         working-directory: candidate
