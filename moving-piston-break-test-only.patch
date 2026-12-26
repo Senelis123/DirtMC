@@ -1,0 +1,98 @@
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -1,4 +1,5 @@
+ mod late_peaceful_tests;
++mod moving_piston_break_tests;
+ mod tnt_bench;
+ 
+ #[tokio::test]
+diff --git a/crates/pumpkin-core/src/world/tests/moving_piston_break_tests.rs b/crates/pumpkin-core/src/world/tests/moving_piston_break_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/tests/moving_piston_break_tests.rs
+@@ -0,0 +1,85 @@
++use crate::entity::ai::test_support;
++use pumpkin_data::{
++    Block, BlockDirection,
++    block_properties::{MovingPistonLikeProperties, StickyPistonLikeProperties},
++    dimension::Dimension,
++    entity::EntityType,
++};
++use pumpkin_util::{math::position::BlockPos, permission::PermissionLvl};
++use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn survival_break_of_orphan_moving_piston_removes_only_extended_base_without_drops()
++-> Result<(), Box<dyn std::error::Error>> {
++    let folder = tempfile::tempdir()?;
++    let server = test_support::server(&folder).await?;
++    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++    let base = BlockPos::new(5, 64, 5);
++    let idle = BlockPos::new(5, 64, 9);
++    let drop_control = BlockPos::new(9, 64, 9);
++    let chunk = base.chunk_position();
++    world
++        .level
++        .insert_loaded_chunk(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++    test_support::load_entities(&world, chunk);
++
++    let mut prop = StickyPistonLikeProperties::default(&Block::PISTON);
++    prop.facing = BlockDirection::East;
++    let mut moving = MovingPistonLikeProperties::default(&Block::MOVING_PISTON);
++    moving.facing = BlockDirection::East;
++    for (position, is_extended) in [(base, true), (idle, false)] {
++        prop.extended = is_extended;
++        world.set_block_state(
++            &position,
++            prop.to_state_id(&Block::PISTON),
++            BlockFlags::NOTIFY_LISTENERS,
++        );
++        let front = position.add(1, 0, 0);
++        world.set_block_state(
++            &front,
++            moving.to_state_id(&Block::MOVING_PISTON),
++            BlockFlags::NOTIFY_LISTENERS,
++        );
++        assert_eq!(world.get_block(&front), &Block::MOVING_PISTON);
++        assert!(world.get_block_entity(&front).is_none());
++        assert_eq!(
++            StickyPistonLikeProperties::from_state_id(world.get_block_state_id(&position)).extended,
++            is_extended
++        );
++    }
++    let (player, _peer) = test_support::java_sound_recipient(&server, &world, "PistonBreakParity")?;
++    // Bypass spawn protection in the fixture without changing the Survival drop path.
++    player.permission_lvl.store(PermissionLvl::Four);
++    assert!(!player.is_creative());
++    let item_count = || {
++        world
++            .entities
++            .load()
++            .iter()
++            .filter(|e| e.get_entity().entity_type == &EntityType::ITEM)
++            .count()
++    };
++    assert_eq!(item_count(), 0);
++    assert!(player.break_block(&world, &base.add(1, 0, 0)));
++    assert_eq!(world.get_block(&base.add(1, 0, 0)), &Block::AIR);
++    assert_eq!(world.get_block(&base), &Block::AIR);
++    assert!(player.break_block(&world, &idle.add(1, 0, 0)));
++    assert_eq!(world.get_block(&idle.add(1, 0, 0)), &Block::AIR);
++    assert_eq!(world.get_block(&idle), &Block::PISTON);
++    assert_eq!(
++        item_count(),
++        0,
++        "neither the moving piston nor its base should drop an item"
++    );
++
++    // Positive control: the same fixture records an ordinary Survival block drop.
++    world.set_block_state(
++        &drop_control,
++        Block::DIRT.default_state.id,
++        BlockFlags::NOTIFY_LISTENERS,
++    );
++    assert!(player.break_block(&world, &drop_control));
++    assert_eq!(item_count(), 1);
++    server.shutdown().await;
++    Ok(())
++}
