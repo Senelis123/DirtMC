@@ -2,168 +2,92 @@ name: DirtMC verification
 
 on:
   push:
-    branches: [deepslate-benchmarks]
+    branches: [dirtmc-sculk-sensor-snapshot]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'crates/pumpkin-world/src/biome/cached_chunk_resolver.rs'
+      - 'sculk-sensor-snapshot.patch'
+      - 'SculkSensorOracle.java'
+      - 'make_test_pack.py'
+      - 'run_vanilla.sh'
 
 permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-verification
+  group: dirtmc-sculk-sensor-snapshot
   cancel-in-progress: false
 
 jobs:
-  verify:
+  sculk_sensor:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 100
     env:
       RUST_VERSION: '1.101.0'
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-      RUSTFLAGS: -C target-cpu=x86-64-v3
-      UPSTREAM_BASE: 7a8734e1bfb2aeb94f0c0cdfd4fe6bf9936a1144
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CANDIDATE_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
     steps:
-      - name: Fetch the exact branch candidate and upstream base
+      - name: Fetch exact validation payload and clean candidate base
         shell: bash
         run: |
           set -euo pipefail
           git init candidate
           git -C candidate remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git -C candidate fetch --depth=1 origin "$GITHUB_SHA"
-          git -C candidate checkout --detach FETCH_HEAD
+          git -C candidate fetch --depth=1 origin "$GITHUB_SHA" "$CANDIDATE_BASE"
+          git -C candidate checkout --detach "$GITHUB_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          git init base
-          git -C base remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
-          git -C base fetch --depth=1 origin "$UPSTREAM_BASE"
-          git -C base checkout --detach FETCH_HEAD
-          test "$(git -C base rev-parse HEAD)" = "$UPSTREAM_BASE"
-          cmp base/Cargo.lock candidate/Cargo.lock
-          git -C base submodule update --init --recursive --depth=1
+          git -C candidate diff --exit-code "$CANDIDATE_BASE" "$GITHUB_SHA" -- crates Cargo.lock Cargo.toml
+          sha256sum candidate/SculkSensorOracle.java candidate/make_test_pack.py candidate/run_vanilla.sh \
+            candidate/sculk-sensor-snapshot.patch
           git -C candidate submodule update --init --recursive --depth=1
+      - name: Run the reference GameTest in the exact vanilla server
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          java_archive="$RUNNER_TEMP/dirtmc-java25.tar.gz"
+          vanilla="$RUNNER_TEMP/dirtmc-vanilla.jar"
+          java_home="$RUNNER_TEMP/dirtmc-java25"
+          result="$RUNNER_TEMP/vanilla-sculk-sensor-result"
+          curl -fsSL --retry 2 -o "$java_archive" 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz'
+          printf '%s  %s\n' 760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0 "$java_archive" | sha256sum -c
+          mkdir "$java_home"
+          tar xzf "$java_archive" --strip-components=1 -C "$java_home"
+          curl -fsSL --retry 2 -o "$vanilla" 'https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar'
+          bash run_vanilla.sh "$java_home" "$vanilla" "$result" sculk_sensor
+          python3 - "${result}/vanilla-26.4.1-sculk_sensor.xml" <<'PY'
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(Path(sys.argv[1]))
+          tests = root.findall('.//testcase')
+          names = {t.attrib['name'].rsplit(':', 1)[-1] for t in tests}
+          expected = {'sculk_sensor_power_and_cooldown', 'calibrated_sensor_latches_input_on_emission'}
+          if len(tests) != len(expected) or names != expected or any(t.find('failure') is not None for t in tests):
+              raise SystemExit(f'Unexpected or incomplete vanilla GameTest report: {names}')
+          print(f'Vanilla 26.4.1: {len(tests)} tests passed')
+          PY
       - name: Install the fixed Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: Verify biome kernel and plugin API contracts
+      - name: Compare unchanged DirtMC ordinary and calibrated sensor behavior
         working-directory: candidate
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-world preserves_interpolated_biomes_and_palette_order
-          cargo +"$RUST_VERSION" run --locked -p pumpkin-codegen -- api check
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-api-compiler coverage::tests::dispatch_inventory
-      - name: Build both servers with the same release options
-        id: build_pair
         shell: bash
         run: |
           set -euo pipefail
-          hot_path=crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
-          if cmp -s "base/$hot_path" "candidate/$hot_path"; then
-            echo 'Expected biome candidate is absent; refusing comparison.' >&2
-            exit 1
-          fi
-          sha256sum "base/$hot_path" "candidate/$hot_path"
-          for source in base candidate; do
-            src_root="$GITHUB_WORKSPACE/$source"
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target-$source"
-            test ! -e "$CARGO_TARGET_DIR"
-            messages="$RUNNER_TEMP/cargo-$source.jsonl"
-            if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
-              --message-format=json-render-diagnostics) > "$messages"; then
-              jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
-              exit 1
-            fi
-            exe=$(jq -ers --arg manifest "$src_root/crates/pumpkin/Cargo.toml" '
-              map(select(.reason == "compiler-artifact" and .manifest_path == $manifest
-                and .target.name == "pumpkin" and (.target.kind | index("bin"))
-                and .executable != null and .fresh == false))
-              | if length == 1 then .[0].executable else error("expected one freshly linked pumpkin executable") end
-            ' "$messages")
-            test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
-            test -x "$exe"
-            install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$source"
-            sha256sum "$RUNNER_TEMP/pumpkin-$source"
-            # Preserve the binary outside the target directory; free disk before the second build.
-            (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
-          done
-          if cmp -s "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"; then
-            echo 'Release executables have identical content; no independent A/B run.' >&2
-            exit 1
-          fi
-      - name: Run world GameTests against both builds
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          status=0
-          for source in base candidate; do
-            rc=0
-            timeout 600s "$RUNNER_TEMP/pumpkin-$source" --tests \
-              --universe "$RUNNER_TEMP/gametest-$source" \
-              --report "$RUNNER_TEMP/gametest-$source.xml" \
-              --packs assets/tests/worldgen-datapacks || rc=$?
-            printf '%s GameTest exit=%s\n' "$source" "$rc"
-            if [ "$rc" != 0 ]; then status=1; fi
-          done
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          import xml.etree.ElementTree as xml
-          temp = Path(os.environ['RUNNER_TEMP'])
-          inventories = {}
-          for source in ('base', 'candidate'):
-              report = temp / f'gametest-{source}.xml'
-              if not report.is_file():
-                  raise SystemExit(f'{source} did not complete a GameTest report')
-              suite = xml.parse(report).getroot()
-              cases = suite.findall('testcase')
-              if not cases or len(cases) != int(suite.attrib['tests']):
-                  raise SystemExit(f'{source} has an empty or incomplete GameTest report')
-              inventory = {c.attrib['name']: (c.attrib['required'], c.find('failure') is not None) for c in cases}
-              if len(inventory) != len(cases):
-                  raise SystemExit(f'{source} has duplicate GameTest names')
-              inventories[source] = inventory
-              print(f'{source}: {len(cases)} GameTests, {suite.attrib["failures"]} reported failures')
-          if inventories['candidate'] != inventories['base']:
-              raise SystemExit('Candidate and base GameTest inventories or outcomes differ')
-          PY
-          exit "$status"
-      - name: Run the matched-build startup smoke benchmark
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          temp = Path(os.environ['RUNNER_TEMP'])
-          config = {label: {'engine': 'pumpkin', 'argv': [str(temp / f'pumpkin-{label}')]}
-                    for label in ('base', 'candidate')}
-          (temp / 'startup-builds.json').write_text(json.dumps(config))
-          PY
-          python3 benchmark_replay.py boot "$RUNNER_TEMP/startup-builds.json" \
-            "$RUNNER_TEMP/startup-benchmark" --repeat 5 --cpus 1
-          cat "$RUNNER_TEMP/startup-benchmark/results.json"
-      - name: Run the four-build benchmark matrix
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          bash run_benchmark_matrix.sh "$RUNNER_TEMP/dirtmc-matrix" \
-            "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"
-      - name: Display measured results on the run page
-        if: ${{ !cancelled() && steps.build_pair.outcome == 'success' }}
-        shell: bash
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          if test -s "$RUNNER_TEMP/dirtmc-matrix/swarm-100/results.json"; then
-            printf '```text\n' >> "$GITHUB_STEP_SUMMARY"
-            status=0
-            python3 benchmark_summary.py "$RUNNER_TEMP/dirtmc-matrix" >> "$GITHUB_STEP_SUMMARY" || status=$?
-            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
-            exit "$status"
-          fi
-      # No deployments, artifact publication, release jobs, secrets, or write tokens.
+          git apply --check sculk-sensor-snapshot.patch
+          git apply sculk-sensor-snapshot.patch
+          git diff --check
+          test "$(git diff --name-only)" = 'crates/pumpkin-core/src/block/entities/sculk_sensor.rs'
+          sha256sum crates/pumpkin-core/src/block/entities/sculk_sensor.rs
+          log="$RUNNER_TEMP/sculk-sensor-focused.txt"
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::entities::sculk_sensor::tests::vanilla_compare_ -- --test-threads=1 | tee "$log"
+          grep -E '^test .*vanilla_compare_sculk_sensor_power_and_cooldown \.\.\. ok$' "$log"
+          grep -E '^test .*vanilla_compare_calibrated_sensor_latches_input_on_emission \.\.\. ok$' "$log"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$log"
+          log="$RUNNER_TEMP/sculk-sensor-suite.txt"
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::entities::sculk_sensor::tests -- --test-threads=1 | tee "$log"
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log"
+      # Test-only overlay; no change to gameplay, deployment, or write permission.
