@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnLandedUponArgs, OnPlaceArgs,
-    OnScheduledTickArgs, PathComputationType, RandomTickArgs,
+    OnScheduledTickArgs, PathComputationType, RandomTickArgs, push_entities_up,
 };
+use crate::entity::EntityBase;
 use crate::world::World;
+use crate::world::game_event::GameEventContext;
 use pumpkin_data::block_properties::FarmlandLikeProperties;
+use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::tag;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
@@ -24,13 +27,8 @@ pub struct FarmlandBlock;
 
 impl BlockBehaviour for FarmlandBlock {
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
-        // TODO: push up entities
         if !can_place_at(args.world.as_ref(), args.position) {
-            args.world.set_block_state(
-                args.position,
-                Block::DIRT.default_state.id,
-                BlockFlags::NOTIFY_ALL,
-            );
+            convert_to_dirt(args.world, args.position, None);
         }
     }
 
@@ -76,11 +74,7 @@ impl BlockBehaviour for FarmlandBlock {
                 );
                 let dim = entity.entity_dimension.load();
                 if can_trample && dim.width * dim.width * dim.height > 0.512 {
-                    args.world.set_block_state(
-                        &pos,
-                        Block::DIRT.default_state.id,
-                        BlockFlags::NOTIFY_ALL,
-                    );
+                    convert_to_dirt(args.world, &pos, Some(args.entity));
                 }
             }
         }
@@ -119,12 +113,7 @@ impl BlockBehaviour for FarmlandBlock {
                 .get_block(&args.position.up())
                 .has_tag(&tag::Block::MINECRAFT_MAINTAINS_FARMLAND)
             {
-                //TODO push entities up
-                args.world.set_block_state(
-                    args.position,
-                    Block::DIRT.default_state.id,
-                    BlockFlags::NOTIFY_ALL,
-                );
+                convert_to_dirt(args.world, args.position, None);
             }
         } else {
             let event =
@@ -151,6 +140,17 @@ impl BlockBehaviour for FarmlandBlock {
     fn is_pathfindable(&self, _state: &BlockState, _computation_type: PathComputationType) -> bool {
         false
     }
+}
+
+pub(super) fn convert_to_dirt(world: &Arc<World>, pos: &BlockPos, source: Option<&dyn EntityBase>) {
+    let dirt = &Block::DIRT.default_state;
+    push_entities_up(world, world.get_block_state(pos), dirt, pos);
+    world.set_block_state(pos, dirt.id, BlockFlags::NOTIFY_ALL);
+    world.emit_game_event_with_context(
+        GameEvent::BlockChange.name(),
+        pos.to_centered_f64(),
+        &GameEventContext::new(source, Some(dirt)),
+    );
 }
 
 fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
@@ -181,4 +181,69 @@ fn is_water_nearby(world: &Arc<World>, block_pos: &BlockPos) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::blocks::dirt_path::DirtPathBlock;
+    use crate::entity::r#type::from_type;
+    use crate::test_support::TestServer;
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_world::chunk::ChunkData;
+    use uuid::Uuid;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn farmland_conversions_lift_only_overlapping_entities() {
+        let server = TestServer::new();
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let site = BlockPos::new(8, 64, 8);
+        world
+            .level
+            .loaded_chunks
+            .insert(site.chunk_position(), ChunkData::empty_sync(0, 0));
+        world.set_block_state(
+            &site.down(),
+            Block::STONE.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        let feet = Vector3::new(8.5, 64.9375, 8.5);
+        let other_feet = feet + Vector3::new(1.5, 0.0, 0.0);
+        let standing = from_type(&EntityType::ZOMBIE, feet, &world, Uuid::new_v4());
+        let nearby = from_type(&EntityType::ZOMBIE, other_feet, &world, Uuid::new_v4());
+        assert!(world.add_entity_silent(standing.clone()));
+        assert!(world.add_entity_silent(nearby.clone()));
+
+        for source in [&Block::FARMLAND, &Block::DIRT_PATH] {
+            let state = if source == &Block::FARMLAND {
+                FarmlandProperties { moisture: 0 }.to_state_id(source)
+            } else {
+                source.default_state.id
+            };
+            world.set_block_state(&site, state, BlockFlags::NOTIFY_ALL);
+            standing.get_entity().set_pos(feet);
+            if source == &Block::FARMLAND {
+                FarmlandBlock.random_tick(RandomTickArgs {
+                    world: &world,
+                    block: source,
+                    state_id: state,
+                    position: &site,
+                });
+            } else {
+                DirtPathBlock.on_scheduled_tick(OnScheduledTickArgs {
+                    world: &world,
+                    block: source,
+                    state_id: source.default_state.id,
+                    position: &site,
+                });
+            }
+            assert_eq!(world.get_block(&site), &Block::DIRT);
+            let y = standing.get_entity().pos.load().y;
+            assert!(
+                (y - (feet.y + 0.0625)).abs() < 1e-6,
+                "{source:?} did not lift feet: {y}"
+            );
+            assert!((nearby.get_entity().pos.load().y - other_feet.y).abs() < 1e-6);
+        }
+    }
 }
