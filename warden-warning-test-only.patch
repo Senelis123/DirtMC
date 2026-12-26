@@ -1,0 +1,144 @@
+diff --git a/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs b/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs
+index 5f46b5fd..900582df 100644
+--- a/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs
++++ b/crates/pumpkin-core/src/block/entities/sculk_shrieker.rs
+@@ -327,6 +327,139 @@ mod tests {
+         }
+     }
+ 
++    fn synced_warning(player: &Player) -> i32 {
++        player
++            .warden_spawn_tracker
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .to_nbt()
++            .get_int("warning_level")
++            .unwrap_or(0)
++    }
++
++    fn seed_warning(player: &Player, warning: i32) {
++        use crate::entity::mob::warden_spawn_tracker::WardenSpawnTracker;
++        let mut nbt = NbtCompound::new();
++        nbt.put_int("warning_level", warning);
++        *player
++            .warden_spawn_tracker
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) =
++            WardenSpawnTracker::from_nbt(&nbt);
++    }
++
++    fn tick_warning(player: &Player) {
++        player
++            .warden_spawn_tracker
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .tick();
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_warden_warning_sync_and_cooldown() -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::mob::warden_spawn_tracker::WardenSpawnTracker;
++        let f = Fixture::new().await?;
++        let (near, _near_peer) =
++            test_support::java_sound_recipient(&f.server, &f.world, "WarnNear")?;
++        let (boundary, _boundary_peer) =
++            test_support::java_sound_recipient(&f.server, &f.world, "WarnBoundary")?;
++        let center = f.pos.to_centered_f64();
++        f.player.get_entity().set_pos(center.add_raw(2.0, 0.0, 0.0));
++        near.get_entity().set_pos(center.add_raw(15.75, 0.0, 0.0));
++        boundary
++            .get_entity()
++            .set_pos(center.add_raw(16.0, 0.0, 0.0));
++        seed_warning(&f.player, 1);
++        seed_warning(&near, 2);
++        seed_warning(&boundary, 4);
++        let warn = || WardenSpawnTracker::try_warn(&f.world, &f.pos, &f.player);
++        assert_eq!(warn(), Some(3));
++        assert_eq!(synced_warning(&near), 3);
++        assert_eq!(synced_warning(&boundary), 4);
++        for _ in 0..199 {
++            tick_warning(&f.player);
++            tick_warning(&near);
++        }
++        assert_eq!(warn(), None);
++        tick_warning(&f.player);
++        assert_eq!(warn(), None, "nearby active cooldown also blocks");
++        tick_warning(&near);
++        assert_eq!(warn(), Some(4));
++        seed_warning(&boundary, 4);
++        for _ in 0..12000 {
++            tick_warning(&boundary);
++        }
++        assert_eq!(synced_warning(&boundary), 4);
++        tick_warning(&boundary);
++        assert_eq!(synced_warning(&boundary), 3);
++        f.world.level.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_warden_fourth_warning_summons_after_90_ticks()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::mob::warden_spawn_tracker::WardenSpawnTracker;
++        use pumpkin_data::entity::EntityPose;
++        let f = Fixture::new().await?;
++        let pos = BlockPos::new(7, 64, 7);
++        test_support::load_entities(&f.world, pos.chunk_position());
++        for x in -5..=5 {
++            for z in -5..=5 {
++                f.world.set_block_state(
++                    &pos.add(x, -1, z),
++                    Block::STONE.default_state.id,
++                    BlockFlags::NOTIFY_ALL,
++                );
++            }
++        }
++        f.player
++            .get_entity()
++            .set_pos(pos.to_centered_f64().add_raw(0.0, 4.0, 0.0));
++        seed_warning(&f.player, 3);
++        let mut props = SculkShriekerLikeProperties::default(&Block::SCULK_SHRIEKER);
++        props.can_summon = true;
++        f.world.set_block_state(
++            &pos,
++            props.to_state_id(&Block::SCULK_SHRIEKER),
++            BlockFlags::NOTIFY_ALL,
++        );
++        let state = || {
++            SculkShriekerLikeProperties::from_state_id(f.world.get_block_state_id(&pos)).shrieking
++        };
++        let warden = || {
++            f.world
++                .entities
++                .load()
++                .iter()
++                .find(|e| e.get_entity().entity_type == &EntityType::WARDEN)
++                .cloned()
++        };
++        SculkShriekerBlock::try_shriek(&f.world, &pos, &f.player);
++        assert!(state());
++        assert_eq!(synced_warning(&f.player), 4);
++        for _ in 0..89 {
++            f.world.tick_chunks();
++            assert!(state());
++            assert!(warden().is_none());
++        }
++        f.world.tick_chunks();
++        assert!(!state());
++        let spawned =
++            warden().ok_or("fourth warning did not summon Warden after scheduled shriek")?;
++        assert_eq!(spawned.get_entity().pose.load(), EntityPose::Emerging);
++        assert_eq!(spawned.get_entity().create_spawn_packet().data.0, 1);
++        seed_warning(&f.player, 0);
++        assert_eq!(
++            WardenSpawnTracker::try_warn(&f.world, &pos, &f.player),
++            None,
++            "nearby Warden, not existing cooldown, blocks warning"
++        );
++        f.world.level.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn sensor_dependency_four_tick_travel() -> Result<(), Box<dyn std::error::Error>> {
+         let f = Fixture::new().await?;
