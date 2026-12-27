@@ -123,12 +123,17 @@ jobs:
             "$RUNNER_TEMP"/perlin-base.bin "$RUNNER_TEMP"/perlin-parity.bin \
             "$RUNNER_TEMP"/perlin-perlin.bin "$RUNNER_TEMP"/perlin-integrated.bin
           test "$(wc -c < "$RUNNER_TEMP/perlin-base.bin")" = 6759680
-          cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-parity.bin"
-          cmp "$RUNNER_TEMP/perlin-perlin.bin" "$RUNNER_TEMP/perlin-integrated.bin"
-          if cmp -s "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-perlin.bin"; then
-            echo 'The Perlin variant reproduced the base output; the patch subset is not doing what it claims.' >&2; exit 1
+          # The Y-only Perlin change is output-preserving by design, so every variant must
+          # reproduce the same f32 bits; what must differ is the code that produced them.
+          for tree in parity perlin integrated; do
+            cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-$tree.bin"
+          done
+          cmp "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-parity"
+          cmp "$RUNNER_TEMP/perlin-replay-perlin" "$RUNNER_TEMP/perlin-replay-integrated"
+          if cmp -s "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-perlin"; then
+            echo 'The Perlin tree linked the same kernel binary as base; the subset is not doing what it claims.' >&2; exit 1
           fi
-          echo 'PERLIN_REPLAY=parity equals base, perlin-only equals integrated, both differ from each other'
+          echo 'PERLIN_REPLAY=all four outputs bit-identical; parity binary equals base, perlin binary equals integrated, perlin differs from base'
       - name: Independently build four release executables with identical options
         shell: bash
         run: |
