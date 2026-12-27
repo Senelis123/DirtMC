@@ -5,11 +5,11 @@ on:
     branches: [dirtmc-bookshelf-check]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'bookshelf-test-only.patch'
-      - 'bookshelf-source.sha256'
-      - 'BookshelfOracle.java'
-      - 'make_bookshelf_pack.py'
-      - 'run_bookshelf_vanilla.sh'
+      - 'bookshelf-hopper-test-only.patch'
+      - 'bookshelf-hopper-source.sha256'
+      - 'BookshelfHopperOracle.java'
+      - 'make_bookshelf_hopper_pack.py'
+      - 'run_bookshelf_hopper_vanilla.sh'
 
 permissions:
   contents: read
@@ -42,7 +42,7 @@ jobs:
           git -C harness checkout --detach "$GITHUB_SHA"
           test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
           git -C harness diff --exit-code "$HARNESS_BASE" "$GITHUB_SHA" -- crates Cargo.lock Cargo.toml
-          sha256sum harness/{BookshelfOracle.java,make_bookshelf_pack.py,run_bookshelf_vanilla.sh,bookshelf-test-only.patch,bookshelf-source.sha256,integration-lab.patch,integration-lab-source.sha256}
+          sha256sum harness/{BookshelfHopperOracle.java,make_bookshelf_hopper_pack.py,run_bookshelf_hopper_vanilla.sh,bookshelf-hopper-test-only.patch,bookshelf-hopper-source.sha256,integration-lab.patch,integration-lab-source.sha256}
           src=https://github.com/Pumpkin-MC/Pumpkin.git
           test "$(git ls-remote "$src" refs/heads/master | cut -f1)" = "$UPSTREAM_BASE"
           git init candidate
@@ -52,11 +52,11 @@ jobs:
           git -C candidate submodule update --init --recursive --depth=1
           git -C candidate apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
           (cd candidate && sha256sum -c ../harness/integration-lab-source.sha256)
-          git -C candidate apply --check "$GITHUB_WORKSPACE/harness/bookshelf-test-only.patch"
-          git -C candidate apply "$GITHUB_WORKSPACE/harness/bookshelf-test-only.patch"
+          git -C candidate apply --check "$GITHUB_WORKSPACE/harness/bookshelf-hopper-test-only.patch"
+          git -C candidate apply "$GITHUB_WORKSPACE/harness/bookshelf-hopper-test-only.patch"
           git -C candidate diff --check
-          (cd candidate && sha256sum -c ../harness/bookshelf-source.sha256)
-      - name: Run the slot and comparator tests in the exact vanilla server
+          (cd candidate && sha256sum -c ../harness/bookshelf-hopper-source.sha256)
+      - name: Run the hopper and codec test in the exact vanilla server
         working-directory: harness
         shell: bash
         run: |
@@ -70,7 +70,7 @@ jobs:
           mkdir "$java_home"
           tar xzf "$java_archive" --strip-components=1 -C "$java_home"
           curl -fsSL --retry 2 -o "$vanilla" 'https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar'
-          bash run_bookshelf_vanilla.sh "$java_home" "$vanilla" "$result" bookshelf
+          bash run_bookshelf_hopper_vanilla.sh "$java_home" "$vanilla" "$result" bookshelf
           python3 - "${result}/vanilla-26.4.1-bookshelf.xml" <<'PY'
           from pathlib import Path
           import sys
@@ -78,21 +78,20 @@ jobs:
           root = ET.parse(Path(sys.argv[1]))
           tests = root.findall('.//testcase')
           names = {t.attrib['name'].rsplit(':', 1)[-1] for t in tests}
-          expected = {'bookshelf_faces_slots_and_held_item', 'bookshelf_comparator_retains_last_used_slot'}
+          expected = {'bookshelf_hopper_and_last_slot_codec'}
           if len(tests) != len(expected) or names != expected or any(t.find('failure') is not None for t in tests):
               raise SystemExit(f'Unexpected or incomplete vanilla GameTest report: {names}')
           print(f'Vanilla 26.4.1: {len(tests)} tests passed')
           PY
       - name: Install the fixed Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: Compare assembled DirtMC slot and comparator paths
+      - name: Compare assembled DirtMC hopper and codec path
         working-directory: candidate
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/bookshelf-focused.txt"
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::chiseled_bookshelf::tests::vanilla_bookshelf_ -- --test-threads=1 | tee "$log"
-          grep -E '^test .*vanilla_bookshelf_all_faces_slots_and_held_item \.\.\. ok$' "$log"
-          grep -E '^test .*vanilla_bookshelf_physical_comparator_keeps_last_slot \.\.\. ok$' "$log"
-          grep -F 'test result: ok. 2 passed; 0 failed;' "$log"
-      # Test-only overlay; slot and physical comparator behavior only; no gameplay change or release.
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::chiseled_bookshelf::tests::vanilla_bookshelf_hopper_and_last_slot_codec -- --test-threads=1 | tee "$log"
+          grep -E '^test .*vanilla_bookshelf_hopper_and_last_slot_codec \.\.\. ok$' "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
+      # Test-only overlay; hopper transfer and shelf codec only; no gameplay change or release.
