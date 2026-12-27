@@ -1,0 +1,69 @@
+name: DirtMC command parity verification
+
+# Batched verification: a push only starts a run when its commit message contains [ci], so a
+# batch of file changes costs one run at the head of the batch. workflow_dispatch stays
+# available for an explicit run.
+on:
+  push:
+    branches: ['dirtmc-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dirtmc-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    env:
+      RUST_VERSION: '1.101.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - name: Check out the exact commit under test
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init src
+          git -C src remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C src fetch --depth=1 origin "$GITHUB_SHA"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build the server
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cd src
+          cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
+      - name: Assert the command changes are registered and linked
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src
+          grep -F 'command("jfr", JFR_DESCRIPTION)' crates/pumpkin-core/src/command/commands/perf.rs
+          grep -F '&["pl"]' crates/pumpkin-core/src/command/commands/plugins.rs
+          if grep -aqF 'Started a diagnostic recording' target/release/pumpkin; then
+            echo 'JFR_COMMAND=present in the linked binary'
+          else
+            echo 'JFR_COMMAND=missing from the linked binary' >&2
+            exit 1
+          fi
+          if grep -aqF 'No plugins are loaded on the server.' target/release/pumpkin; then
+            echo 'PLUGINS_COMMAND=present in the linked binary'
+          else
+            echo 'PLUGINS_COMMAND=missing from the linked binary' >&2
+            exit 1
+          fi
+      - name: Run the command unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- command
