@@ -1,0 +1,124 @@
+name: DirtMC flaky landing test
+
+on:
+  push:
+    branches: [dirtmc-flaky-landing]
+    paths:
+      - '.github/workflows/deepslate-verify.yml'
+      - 'crates/pumpkin-core/src/server/builtin_test_functions/block_placement_parity.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dirtmc-flaky-landing
+  cancel-in-progress: false
+
+jobs:
+  landing:
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUST_VERSION: '1.101.0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - name: Check out the exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init source
+          git -C source remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C source fetch --depth=1 origin "$GITHUB_SHA"
+          git -C source checkout --detach "$GITHUB_SHA"
+          test "$(git -C source rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C source submodule update --init --recursive --depth=1
+
+      - name: Require the patched wait and nothing else in the test
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=source/crates/pumpkin-core/src/server/builtin_test_functions/block_placement_parity.rs
+          grep -Fq 'Require the column to be clear inside the wait' "$file"
+          python3 - "$file" <<'PY'
+          import sys
+          text = open(sys.argv[1]).read()
+          start = text.index('pub(super) async fn test_suspicious_blocks_break_when_they_land')
+          end = text.index('pub(super) async fn test_banner_placement_and_drops')
+          body = text[start:end]
+          wait_at = body.index('then_wait_until')
+          execute_at = body.index('then_execute')
+          column_check = body.index('assert_block_not_present')
+          item_check = body.index('assert_item_entity_not_present')
+          if not (wait_at < column_check < execute_at < item_check):
+              raise SystemExit('the column check must sit inside the wait and the item check after it')
+          print('FLAKY_TEST_SHAPE_OK')
+          PY
+
+      - name: Build the release binary from this commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustc +"$RUST_VERSION" -vV
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          messages="$RUNNER_TEMP/cargo.jsonl"
+          if ! (cd source && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
+            --message-format=json-render-diagnostics) > "$messages"; then
+            jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
+            exit 1
+          fi
+          exe=$(jq -ers --arg manifest "$PWD/source/crates/pumpkin/Cargo.toml" '
+            map(select(.reason=="compiler-artifact" and .manifest_path==$manifest
+              and .target.name=="pumpkin" and (.target.kind|index("bin"))
+              and .executable!=null and .fresh==false))
+            | if length==1 then .[0].executable else error("Expected one freshly linked executable") end
+          ' "$messages")
+          test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
+          install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-landing"
+          sha256sum "$RUNNER_TEMP/pumpkin-landing"
+
+      - name: Run the landing test 50 times
+        shell: bash
+        run: |
+          set -euo pipefail
+          ret=0
+          ( cd source && timeout 900s "$RUNNER_TEMP/pumpkin-landing" --tests \
+            pumpkin:suspicious_blocks_break_when_they_land --repeatCount 50 \
+            --universe "$RUNNER_TEMP/landing-universe" --report "$RUNNER_TEMP/landing.xml" ) || ret=$?
+          printf 'LANDING_EXIT=%s\n' "$ret"
+          printf 'LANDING_CASES=%s\n' "$(grep -c '<testcase' "$RUNNER_TEMP/landing.xml" || true)"
+          printf 'LANDING_FAILURES=%s\n' "$(grep -c '<failure' "$RUNNER_TEMP/landing.xml" || true)"
+          test "$ret" = 0
+          test "$(grep -c '<failure' "$RUNNER_TEMP/landing.xml" || true)" = 0
+
+      - name: Full inventory and lifecycle diagnostics on the same build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ret=0
+          ( cd source && timeout 1200s "$RUNNER_TEMP/pumpkin-landing" --tests \
+            --universe "$RUNNER_TEMP/universe" --report "$RUNNER_TEMP/world.xml" \
+            --packs assets/tests/worldgen-datapacks ) || ret=$?
+          printf 'WORLD_EXIT=%s\n' "$ret"
+          printf 'WORLD_CASES=%s\n' "$(grep -c '<testcase' "$RUNNER_TEMP/world.xml")"
+          test "$ret" = 0
+          test "$(grep -c '<testcase' "$RUNNER_TEMP/world.xml")" = 341
+          ret=0
+          ( cd source && timeout 300s "$RUNNER_TEMP/pumpkin-landing" --tests pumpkin:simulated_player_lifecycle \
+            --repeatCount 20 --universe "$RUNNER_TEMP/lifecycle" --report "$RUNNER_TEMP/lifecycle.xml" ) || ret=$?
+          printf 'LIFECYCLE_EXIT=%s\n' "$ret"
+          test "$ret" = 0
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          printf 'COMMIT=%s\n' "$GITHUB_SHA"
+          printf 'BUILD_SHA256=%s\n' "$(sha256sum "$RUNNER_TEMP/pumpkin-landing" 2>/dev/null | awk '{print $1}')"
