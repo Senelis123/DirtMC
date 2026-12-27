@@ -105,7 +105,13 @@ impl BlockBehaviour for TripwireBlock {
                 pumpkin_data::game_event::GameEvent::Shear.name(),
                 args.position.to_centered_f64(),
             );
-            // TODO: Deduct 1 durability from held shears (skip in Creative mode).
+            // Vanilla deducts one durability from the shears that disarm a tripwire, in survival only.
+            if args.player.gamemode.load() != pumpkin_util::GameMode::Creative {
+                args.player.damage_item_in_slot(
+                    &pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND,
+                    1,
+                );
+            }
         }
     }
 
