@@ -6,6 +6,12 @@ name: DirtMC old-versus-new upstream base A/B
 # workflow_dispatch only: this never runs because of a push, so it cannot add noise to a run in flight.
 on:
   workflow_dispatch:
+  # A dispatch-only workflow is not registered until it exists on the default branch, and master carries
+  # no benchmark workflows by design. A push trigger on a file nobody else touches starts it from this
+  # branch without that, and pushing the trigger file is an explicit act, not an automatic run.
+  push:
+    paths:
+      - 'ab-trigger.txt'
 
 permissions:
   contents: read
