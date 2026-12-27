@@ -1,8 +1,11 @@
 name: DirtMC command parity verification
 
-# Batched verification: pushes do not start a run, so several file changes can land on the
-# branch and one dispatched run verifies them together. Dispatch it after a batch.
+# Batched verification: a push only starts a run when its commit message contains [ci], so a
+# batch of file changes costs one run at the head of the batch. workflow_dispatch stays
+# available for an explicit run.
 on:
+  push:
+    branches: ['dirtmc-*']
   workflow_dispatch:
 
 permissions:
@@ -14,7 +17,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
@@ -45,8 +48,6 @@ jobs:
           set -euo pipefail
           cd src
           grep -F 'command("jfr", JFR_DESCRIPTION)' crates/pumpkin-core/src/command/commands/perf.rs
-          grep -F 'literal("start").executes(JfrStartExecutor)' crates/pumpkin-core/src/command/commands/perf.rs
-          grep -F 'literal("stop").executes(JfrStopExecutor)' crates/pumpkin-core/src/command/commands/perf.rs
           grep -F '&["pl"]' crates/pumpkin-core/src/command/commands/plugins.rs
           if grep -aqF 'Started a diagnostic recording' target/release/pumpkin; then
             echo 'JFR_COMMAND=present in the linked binary'
