@@ -20,8 +20,11 @@ implementations under the same load.
 - Committed to vanilla parity. Behaviour is checked against a real vanilla
   server of the same version, not against documentation or another server's
   claims.
-- Compatible with Pumpkin's plugin API and crate layout, so plugins written for
-  upstream keep working here.
+- Aiming for PumpkinMC plugin API compatibility. The crate layout and the plugin
+  API stay as upstream defines them, so an existing plugin has a path to run
+  here. That is a goal, not a guarantee: compatibility is verified for the
+  contracts we test, and a plugin that depends on behaviour we have not
+  exercised may still differ.
 
 ## Status
 
