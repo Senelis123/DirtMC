@@ -205,7 +205,13 @@ impl ThrownItemEntity {
     }
 
     fn can_hit_entity(&self, world: &World, other: &dyn EntityBase) -> bool {
-        other.can_be_hit_by_projectile() && self.owner.can_hit(world, other.get_entity())
+        // Vanilla `Entity.canBeHitByProjectile` is `isAlive() && isPickable()`, and a projectile is
+        // never pickable, so a projectile is never the target of another projectile. Keeping that
+        // rule also removes the projectile-versus-projectile scan that makes a dense snowball farm
+        // grow with the square of the projectile count.
+        other.get_projectile_owner().is_none()
+            && other.can_be_hit_by_projectile()
+            && self.owner.can_hit(world, other.get_entity())
     }
 
     const fn get_entity(&self) -> &Entity {
