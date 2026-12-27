@@ -139,14 +139,14 @@ impl ThrownItemEntity {
 /// spit - is excluded here. `get_projectile_owner()` is `Some` for every projectile type and `None`
 /// for everything else, which is what makes this a projectile test at all.
 fn is_excluded_projectile_target(other: &dyn EntityBase) -> bool {
-    other.get_projectile_owner().is_some()
-        && !matches!(
-            *other.get_entity().entity_type,
-            EntityType::FIREBALL
-                | EntityType::WIND_CHARGE
-                | EntityType::BREEZE_WIND_CHARGE
-                | EntityType::SHULKER_BULLET
-        )
+    if other.get_projectile_owner().is_none() {
+        return false;
+    }
+    let entity_type = other.get_entity().entity_type;
+    entity_type != &EntityType::FIREBALL
+        && entity_type != &EntityType::WIND_CHARGE
+        && entity_type != &EntityType::BREEZE_WIND_CHARGE
+        && entity_type != &EntityType::SHULKER_BULLET
 }
 
 
