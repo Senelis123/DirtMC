@@ -374,18 +374,106 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/frozen"
-          # Fixed load, not a search. 100 clients is the most this runner's client swarm carries
-          # without degrading (150 clients: 14.2 client ticks/s, more than 130 skipped slots), so the
-          # load is fixed at 100 and calibration only has to show that it lands near the server's tick
-          # budget and that the measurement is stable enough to separate builds.
-          python3 benchmark_sustained.py "$out/assets/calibration-builds.json" "$out/assets/swarm" "$out/calibration" \
-            --fixture "$out/fixture" --bots 100 --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 3 \
-            --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
-          python3 - "$out/calibration/results.json" "$out/load.txt" <<'PY'
+          # Fixed load, chosen from a short sweep rather than a search per run. The previous series
+          # fixed 100 clients because the client swarm carried it, but on this base 100 clients put the
+          # unmodified server at 99.6% of one core, 57.3 ms ticks and a 19.2% run-to-run spread, which is
+          # saturation, not a measurement. The sweep keeps the load fixed once chosen and picks the
+          # highest load that is both near the tick budget and stable, so the grids compare builds with
+          # real headroom instead of under saturation.
+          # 100 clients is measured first as a reference for the previous series' number, never
+          # chosen: it is the load that turned out to be saturated on this base.
+          CANDIDATES="100 80 70"
+          BUDGET_MS=50.0
+          NEAR_BUDGET=0.15
+          STABLE=0.05
+          CHOSEN=""
+          for bots in $CANDIDATES; do
+            echo "CALIBRATION_CANDIDATE=$bots"
+            python3 benchmark_sustained.py "$out/assets/calibration-builds.json" "$out/assets/swarm" "$out/cal-$bots" \
+              --fixture "$out/fixture" --bots "$bots" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 3 \
+              --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence || {
+                echo "CALIBRATION_LOAD=$bots unusable: the run itself failed"
+                continue
+              }
+            status=0
+            python3 - "$out/cal-$bots/results.json" "$bots" "$BUDGET_MS" "$NEAR_BUDGET" "$STABLE" <<'PYCAL' || status=$?
           import json, sys
           from pathlib import Path
           from statistics import median
           rows = json.loads(Path(sys.argv[1]).read_text())
+          load = int(sys.argv[2])
+          budget, near, stable = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+          group = [r for r in rows if r['bots'] == load]
+          if len(group) < 3 or not all(r.get('valid') for r in group):
+              for row in group:
+                  print(f'INVALID={load}:{row.get("reason", "")} settled={row.get("window_settled")} '
+                        f'client_valid={(row.get("client_fixed_window") or {}).get("valid")}')
+              print(f'CALIBRATION_LOAD={load} rejected: invalid rows')
+              raise SystemExit(1)
+          mspt = [r['fixed_window']['rolling_mspt_median'] for r in group]
+          tps = [r['fixed_window']['game_tps'] for r in group]
+          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in group]
+          mspt_med = median(mspt)
+          spread = (max(mspt) - min(mspt)) / mspt_med
+          cpu_per_tick = median([(c / 100.0) / t for c, t in zip(cpu, tps)])
+          print(f'CALIBRATION={load}: base mspt median {mspt_med:.2f} ms (spread {spread*100:.1f}%), '
+                f'tps median {median(tps):.3f}, server cpu median {median(cpu):.2f}% of one core, '
+                f'cpu per tick {cpu_per_tick:.6f} s')
+          ok = True
+          if abs(mspt_med - budget) / budget > near:
+              print(f'CALIBRATION_LOAD={load} rejected: mspt {mspt_med:.2f} ms is more than '
+                    f'{near*100:.0f}% away from {budget:.0f} ms')
+              ok = False
+          if spread > stable:
+              print(f'CALIBRATION_LOAD={load} rejected: mspt spread {spread*100:.1f}% exceeds {stable*100:.0f}%')
+              ok = False
+          if median(cpu) > 95.0:
+              print(f'CALIBRATION_LOAD={load} rejected: the base already uses {median(cpu):.2f}% of one core, '
+                    'which is saturation rather than a measurable load')
+              ok = False
+          Path(sys.argv[1]).with_name('summary.json').write_text(json.dumps({
+              'bots': load,
+              'mspt_median': round(mspt_med, 2),
+              'mspt_spread': round(spread, 4),
+              'tps_median': round(median(tps), 3),
+              'server_cpu_pct_one_core': round(median(cpu), 2),
+              'cpu_seconds_per_tick': round(cpu_per_tick, 6),
+              'usable': ok,
+          }) + '\n')
+          print(f'CALIBRATION_USABLE={load}:{ok}')
+          raise SystemExit(0 if ok else 1)
+          PYCAL
+            if [ "$bots" = "100" ]; then
+              echo "CALIBRATION_REFERENCE=100 measured for the record, never chosen"
+              continue
+            fi
+            if [ "$status" = "0" ]; then
+              CHOSEN="$bots"
+              break
+            fi
+          done
+          if [ -z "$CHOSEN" ]; then
+            printf 'no candidate load was both near the tick budget and stable; every candidate is recorded above\n' >&2
+            exit 1
+          fi
+          echo "CHOSEN_LOAD=$CHOSEN"
+          python3 - "$out/cal-$CHOSEN/results.json" "$out/load.txt" "$CHOSEN" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = json.loads(Path(sys.argv[1]).read_text())
+          load = int(sys.argv[3])
+          group = [r for r in rows if r['bots'] == load]
+          mspt = [r['fixed_window']['rolling_mspt_median'] for r in group]
+          tps = [r['fixed_window']['game_tps'] for r in group]
+          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in group]
+          mspt_med = median(mspt)
+          spread = (max(mspt) - min(mspt)) / mspt_med
+          cpu_per_tick = median([(c / 100.0) / t for c, t in zip(cpu, tps)])
+          sweep = {}
+          for path in sorted(Path(sys.argv[1]).parent.parent.glob('cal-*/summary.json')):
+              entry = json.loads(path.read_text())
+              sweep[str(entry['bots'])] = entry
           # Rule, written before any grid runs and recorded beside the results.
           # Why the ranking metric changed: the previous rule ranked on game TPS and required the
           # unmodified base to fall below 20 TPS. TPS is quantized at 20, so a genuinely faster build
@@ -393,34 +481,9 @@ jobs:
           # budget but never below the old threshold, which blocked a measurement 8% from the ceiling.
           # The grids therefore rank on median rolling MSPT and on server CPU-seconds per game tick at
           # the fixed load, still report game TPS, and call any difference inside the tie band a tie.
-          LOAD = 100
-          BUDGET_MS = 50.0
-          NEAR_BUDGET = 0.15
-          STABLE = 0.05
-          group = [r for r in rows if r['bots'] == LOAD]
-          if len(group) < 3 or not all(r['valid'] for r in group):
-              for row in group:
-                  print(f'INVALID={LOAD}:{row.get("reason", "")} settled={row.get("window_settled")} '
-                        f'client_valid={(row.get("client_fixed_window") or {}).get("valid")}')
-              raise SystemExit(f'invalid calibration rows at {LOAD} clients')
-          mspt = [r['fixed_window']['rolling_mspt_median'] for r in group]
-          tps = [r['fixed_window']['game_tps'] for r in group]
-          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in group]
-          mspt_med = median(mspt)
-          spread = (max(mspt) - min(mspt)) / mspt_med
-          cpu_per_tick = median([(c / 100.0) / t for c, t in zip(cpu, tps)])
-          print(f'CALIBRATION={LOAD}: base mspt median {mspt_med:.2f} ms (spread {spread*100:.1f}%), '
-                f'tps median {median(tps):.3f}, server cpu median {median(cpu):.2f}% of one core, '
-                f'cpu per tick {cpu_per_tick:.6f} s')
-          if abs(mspt_med - BUDGET_MS) / BUDGET_MS > NEAR_BUDGET:
-              raise SystemExit(f'load does not sit near the tick budget: base mspt {mspt_med:.2f} ms is '
-                               f'more than {NEAR_BUDGET*100:.0f}% away from {BUDGET_MS:.0f} ms')
-          if spread > STABLE:
-              raise SystemExit(f'calibration is not stable: mspt spread {spread*100:.1f}% over {len(group)} '
-                               f'runs exceeds {STABLE*100:.0f}%')
           tie_band = max(2 * spread, 0.02)
           criteria = {
-              'bots': LOAD,
+              'bots': load,
               'rate': 16,
               'warmup_s': 45,
               'steady_s': 40,
@@ -430,9 +493,13 @@ jobs:
               'secondary_metric': 'median game tps, quantized at 20, reported not ranked',
               'tie_band_relative': round(tie_band, 4),
               'tie_rule': 'differences inside the tie band are reported as a tie, not as a win',
-              'near_budget_requirement': f'base median mspt within {NEAR_BUDGET*100:.0f}% of {BUDGET_MS:.0f} ms',
-              'stability_requirement': f'base mspt run-to-run spread under {STABLE*100:.0f}%',
+              'near_budget_requirement': 'base median mspt within 15% of 50 ms',
+              'stability_requirement': 'base mspt run-to-run spread under 5%',
+              'saturation_requirement': 'base median server cpu below 95% of one core',
+              'load_sweep': 'candidates 80 then 70 clients; the first that is near budget, stable and not saturated is used',
               'why_the_metric_changed': 'TPS is quantized at 20, so a faster build shows nothing there; the base at 100 clients held 19.9 TPS with 46 ms ticks, and the old TPS rule rejected a load that was 8% from the tick budget',
+              'load_sweep_results': sweep,
+              'why_the_load_changed': 'at 100 clients this base used 99.6% of one core with 57.3 ms ticks and a 19.2% run-to-run spread; a saturated server is not a stable place to rank builds',
               'base_calibration': {
                   'mspt_median': round(mspt_med, 2),
                   'mspt_spread': round(spread, 4),
@@ -441,10 +508,9 @@ jobs:
                   'cpu_seconds_per_tick': round(cpu_per_tick, 6),
               },
           }
-          Path(sys.argv[2]).write_text(str(LOAD) + '\n')
+          Path(sys.argv[2]).write_text(str(load) + '\n')
           Path(sys.argv[2]).with_name('criteria.json').write_text(json.dumps(criteria, indent=2) + '\n')
           print('CALIBRATION_CRITERIA=' + json.dumps(criteria))
-          print(f'CHOSEN_LOAD={LOAD}')
           PY
       - name: Split grid at the calibrated load
         working-directory: harness
