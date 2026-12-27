@@ -192,7 +192,9 @@ pub fn can_hit_entity<A: AbstractArrow + ?Sized>(arrow: &A, other: &dyn EntityBa
     {
         return false;
     }
-    other.can_be_hit_by_projectile()
+    // A projectile is never the target of another projectile; see the shared rule in `can_hit_entity`.
+    other.get_projectile_owner().is_none()
+        && other.can_be_hit_by_projectile()
         && arrow.owner().can_hit(&world, other.get_entity())
         && !arrow.flight().has_pierced(other.get_entity())
 }
