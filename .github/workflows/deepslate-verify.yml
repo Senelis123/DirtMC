@@ -517,7 +517,8 @@ jobs:
               'warmup_s': 45,
               'steady_s': 40,
               'spacing_s': 5,
-              'repeat': 5,
+              'repeat': 4,
+              'repeat_reason': 'the Williams balanced order the grids use requires exactly four builds and four repeats',
               'ranking_metric': 'median rolling mspt, then server cpu-seconds per game tick',
               'secondary_metric': 'median game tps, quantized at 20, reported not ranked',
               'tie_band_relative': round(tie_band, 4),
@@ -549,8 +550,11 @@ jobs:
           out="$RUNNER_TEMP/frozen"
           load=$(cat "$out/load.txt")
           test -n "$load"
+          # Four builds and four repeats is what the Williams balanced order requires; with --repeat 5
+          # the harness rejects the call outright, which is what killed the first grid attempt in run
+          # 52158345685 after calibration had already chosen its load.
           python3 benchmark_sustained.py "$out/assets/split-builds.json" "$out/assets/swarm" "$out/split" \
-            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 5 \
+            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
             --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
       - name: Comparison grid at the same load
         working-directory: harness
@@ -561,7 +565,7 @@ jobs:
           load=$(cat "$out/load.txt")
           test -n "$load"
           python3 benchmark_sustained.py "$out/assets/comparison-builds.json" "$out/assets/swarm" "$out/comparison" \
-            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 5 \
+            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
             --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
       - name: Summarise both grids against the recorded rule
         if: always()
