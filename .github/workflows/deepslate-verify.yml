@@ -18,6 +18,7 @@ on:
       - 'integration-lab-source.sha256'
       - 'split-parity-source.sha256'
       - 'split-perlin-source.sha256'
+      - 'ab-trigger.txt'
 
 permissions:
   contents: read
@@ -28,7 +29,7 @@ concurrency:
 
 jobs:
   frozen-comparison:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -637,3 +638,143 @@ jobs:
               print(f'BASELINE_DRIFT={repo}: pinned {pinned}, latest {latest}, {note}')
           PY
       # No releases, deploys, artifact publication, secrets or write permissions.
+  base-ab:
+    # Started by a commit message containing [ab]; this workflow is the only one this repository
+    # allows to run on push, so the A/B rides in it rather than in a workflow of its own.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[ab]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      OLD_BASE: 7e06dabc26eec3233cf2480e1c54fbecb8078135
+      NEW_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '85'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Build both upstream bases with identical options
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          upstream=https://github.com/Pumpkin-MC/Pumpkin.git
+          for pair in "old $OLD_BASE" "new $NEW_BASE"; do
+            set -- $pair
+            name=$1; base=$2
+            git init "$name"
+            git -C "$name" remote add origin "$upstream"
+            git -C "$name" fetch --depth=1 origin "$base"
+            git -C "$name" checkout --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$base"
+            git -C "$name" submodule update --init --recursive --depth=1
+            (cd "$name" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin)
+            install -m 0755 "$name/target/release/pumpkin" "$RUNNER_TEMP/pumpkin-$name"
+          done
+          sha256sum "$RUNNER_TEMP/pumpkin-old" "$RUNNER_TEMP/pumpkin-new"
+          if cmp -s "$RUNNER_TEMP/pumpkin-old" "$RUNNER_TEMP/pumpkin-new"; then
+            echo 'the two bases produced identical binaries; nothing to compare' >&2
+            exit 1
+          fi
+
+      - name: Prepare the pinned clients, Calcite and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ab"
+          mkdir "$out"
+          # prepare_frozen_runtime.py insists on four distinct variant binaries; the two extra paths are
+          # copies used only to satisfy that, and the A/B below measures old-base and new-base alone.
+          cp "$RUNNER_TEMP/pumpkin-old" "$RUNNER_TEMP/pumpkin-old-copy"
+          cp "$RUNNER_TEMP/pumpkin-new" "$RUNNER_TEMP/pumpkin-new-copy"
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-old" --parity "$RUNNER_TEMP/pumpkin-new" \
+            --perlin "$RUNNER_TEMP/pumpkin-old-copy" --integrated "$RUNNER_TEMP/pumpkin-new-copy"
+          rm -- "$RUNNER_TEMP/pumpkin-old-copy" "$RUNNER_TEMP/pumpkin-new-copy"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          split = json.loads((root / 'split-builds.json').read_text())
+          ab = {
+              'old-base': split['upstream-base'],
+              'new-base': split['parity-only'],
+          }
+          (root / 'ab-builds.json').write_text(json.dumps(ab, indent=2) + '\n')
+          print('AB_BUILDS=' + ','.join(ab))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          if len(overworld) < 4:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} overworld regions')
+          print(f'FROZEN_FIXTURE_REGIONS={len(overworld)}')
+          print('FROZEN_FIXTURE_NOTE=one fixture generated here and used unchanged by both bases')
+          PY
+
+      - name: Measure old base against new base back to back
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ab"
+          python3 benchmark_sustained.py "$out/assets/ab-builds.json" "$out/assets/swarm" "$out/ab" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 6 \
+            --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/ab/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = [r for r in json.loads(Path(sys.argv[1]).read_text()) if r.get('valid')]
+          groups = {}
+          for row in rows:
+              groups.setdefault(row['label'], []).append(row)
+          table = []
+          for label, rs in groups.items():
+              mspt = [r['fixed_window']['rolling_mspt_median'] for r in rs]
+              tps = [r['fixed_window']['game_tps'] for r in rs]
+              cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in rs]
+              med = median(mspt)
+              spread = (max(mspt) - min(mspt)) / med
+              table.append((med, label, median(tps), median(cpu), spread, len(rs)))
+          table.sort()
+          print(f'AB_LOAD={rows[0]["bots"]} repeats={len(rows)//max(1,len(groups))}')
+          for med, label, tps, cpu, spread, n in table:
+              print(f'AB_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% '
+                    f'tps={tps:.3f} cpu={cpu:.2f}% runs={n}')
+          if len(table) != 2:
+              raise SystemExit('expected exactly two builds in the A/B')
+          (old_med, old_label, *_ ), (new_med, new_label, *_ ) = table
+          old = groups[old_label]; new = groups[new_label]
+          old_spread = (max(r['fixed_window']['rolling_mspt_median'] for r in old)
+                        - min(r['fixed_window']['rolling_mspt_median'] for r in old)) / old_med
+          new_spread = (max(r['fixed_window']['rolling_mspt_median'] for r in new)
+                        - min(r['fixed_window']['rolling_mspt_median'] for r in new)) / new_med
+          band = max(2 * max(old_spread, new_spread), 0.02)
+          delta = (new_med - old_med) / old_med
+          verdict = 'tie' if abs(delta) <= band else ('new is slower' if delta > 0 else 'new is faster')
+          print(f'AB_RESULT old={old_med:.2f}ms new={new_med:.2f}ms delta={delta*100:+.1f}% '
+                f'tie_band={band*100:.1f}% verdict={verdict}')
+          print('AB_NOTE=positive delta means the two upstream commits made the base slower; '
+                'inside the tie band it is not a measured difference')
+          PY
