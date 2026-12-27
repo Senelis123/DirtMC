@@ -1,31 +1,36 @@
-name: DirtMC verification
+name: DirtMC split runtime comparison
 
 on:
   push:
-    branches: [dirtmc-integration-runtime-r2]
+    branches: [dirtmc-runtime-split-100]
     paths:
       - '.github/workflows/deepslate-verify.yml'
-      - 'benchmark_idle.py'
-      - 'benchmark_startup.py'
       - 'benchmark_sustained.py'
       - 'benchmark_swarm.py'
       - 'instrument_swarm.py'
-      - 'prepare_runtime_verification.py'
-      - 'perlin_vertical_replay.rs'
+      - 'prepare_split_runtime.py'
+      - 'make_world_fixture.py'
       - 'summarize_client_load.py'
+      - 'perlin_vertical_replay.rs'
+      - 'parity-only.patch'
+      - 'perlin-only.patch'
+      - 'integration-lab.patch'
+      - 'integration-lab-source.sha256'
+      - 'split-parity-source.sha256'
+      - 'split-perlin-source.sha256'
 
 permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-integration-runtime-r2
+  group: dirtmc-runtime-split-100
   cancel-in-progress: false
 
 jobs:
-  integrated-candidate:
+  split-comparison:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 330
     env:
       RUST_VERSION: '1.101.0'
       UPSTREAM_BASE: 7e06dabc26eec3233cf2480e1c54fbecb8078135
@@ -38,7 +43,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       RUSTFLAGS: -C target-cpu=x86-64-v3
     steps:
-      - name: Fetch exact test payload and prepare two independent upstream trees
+      - name: Fetch exact test payload and prepare four independent upstream trees
         shell: bash
         run: |
           set -euo pipefail
@@ -63,11 +68,15 @@ jobs:
           git -C harness checkout --detach "$GITHUB_SHA"
           test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
           git -C harness diff --exit-code "$BENCHMARK_BASE" "$GITHUB_SHA" -- benchmark_replay.py crates tools Cargo.lock Cargo.toml
-          sha256sum harness/benchmark_idle.py harness/benchmark_startup.py harness/benchmark_sustained.py harness/benchmark_swarm.py harness/instrument_swarm.py harness/prepare_runtime_verification.py harness/summarize_client_load.py harness/integration-lab.patch harness/integration-lab-source.sha256 harness/benchmark_replay.py harness/perlin_vertical_replay.rs
+          sha256sum harness/benchmark_sustained.py harness/benchmark_swarm.py harness/instrument_swarm.py \
+            harness/prepare_split_runtime.py harness/make_world_fixture.py harness/summarize_client_load.py \
+            harness/perlin_vertical_replay.rs harness/parity-only.patch harness/perlin-only.patch \
+            harness/integration-lab.patch harness/integration-lab-source.sha256 \
+            harness/split-parity-source.sha256 harness/split-perlin-source.sha256 harness/integration-lab-source.sha256
           upstream=https://github.com/Pumpkin-MC/Pumpkin.git
           current=$(git ls-remote "$upstream" refs/heads/master | cut -f1)
-          test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck the isolated candidate.\n' "$current" >&2; exit 1; }
-          for tree in base candidate; do
+          test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck the split comparison.\n' "$current" >&2; exit 1; }
+          for tree in base parity perlin integrated; do
             git init "$tree"
             git -C "$tree" remote add origin "$upstream"
             git -C "$tree" fetch --depth=1 origin "$UPSTREAM_BASE"
@@ -75,21 +84,28 @@ jobs:
             test "$(git -C "$tree" rev-parse HEAD)" = "$UPSTREAM_BASE"
             git -C "$tree" submodule update --init --recursive --depth=1
           done
-          git -C candidate apply --check "$GITHUB_WORKSPACE/harness/integration-lab.patch"
-          git -C candidate apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
-          git -C candidate diff --check
-          cut -d ' ' -f 3- harness/integration-lab-source.sha256 | LC_ALL=C sort > "$RUNNER_TEMP/integration-expected"
-          git -C candidate diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/integration-actual"
-          diff -u "$RUNNER_TEMP/integration-expected" "$RUNNER_TEMP/integration-actual"
-          (cd candidate && sha256sum -c ../harness/integration-lab-source.sha256)
+          git -C parity apply --check "$GITHUB_WORKSPACE/harness/parity-only.patch"
+          git -C parity apply "$GITHUB_WORKSPACE/harness/parity-only.patch"
+          git -C perlin apply --check "$GITHUB_WORKSPACE/harness/perlin-only.patch"
+          git -C perlin apply "$GITHUB_WORKSPACE/harness/perlin-only.patch"
+          git -C integrated apply --check "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+          git -C integrated apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
           git -C base diff --exit-code
-          cmp base/Cargo.lock candidate/Cargo.lock
-      - name: Compare every output bit from independently compiled Perlin kernels
+          for pair in "parity split-parity-source.sha256" "perlin split-perlin-source.sha256" "integrated integration-lab-source.sha256"; do
+            set -- $pair
+            git -C "$1" diff --check
+            cut -d ' ' -f 3- "harness/$2" | LC_ALL=C sort > "$RUNNER_TEMP/expected-$1"
+            git -C "$1" diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/actual-$1"
+            diff -u "$RUNNER_TEMP/expected-$1" "$RUNNER_TEMP/actual-$1"
+            (cd "$1" && sha256sum -c "../harness/$2")
+            cmp base/Cargo.lock "$1/Cargo.lock"
+          done
+      - name: Compare independently compiled Perlin kernels across the four variants
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
-          for tree in base candidate; do
+          for tree in base parity perlin integrated; do
             example="$tree/crates/pumpkin-util/examples/perlin_vertical_replay.rs"
             mkdir -p "$(dirname "$example")"
             cp harness/perlin_vertical_replay.rs "$example"
@@ -99,103 +115,30 @@ jobs:
             install -m 0755 "$CARGO_TARGET_DIR/release/examples/perlin_vertical_replay" "$RUNNER_TEMP/perlin-replay-$tree"
             "$RUNNER_TEMP/perlin-replay-$tree" replay > "$RUNNER_TEMP/perlin-$tree.bin"
             rm -- "$example"
+            git -C "$tree" diff --exit-code -- crates/pumpkin-util/examples
             (cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
-          if cmp -s "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-candidate"; then
-            echo 'Unexpected identical replay binaries.' >&2; exit 1
-          fi
-          sha256sum "$RUNNER_TEMP"/perlin-replay-{base,candidate} "$RUNNER_TEMP"/perlin-{base,candidate}.bin
+          sha256sum "$RUNNER_TEMP"/perlin-replay-base "$RUNNER_TEMP"/perlin-replay-parity \
+            "$RUNNER_TEMP"/perlin-replay-perlin "$RUNNER_TEMP"/perlin-replay-integrated \
+            "$RUNNER_TEMP"/perlin-base.bin "$RUNNER_TEMP"/perlin-parity.bin \
+            "$RUNNER_TEMP"/perlin-perlin.bin "$RUNNER_TEMP"/perlin-integrated.bin
           test "$(wc -c < "$RUNNER_TEMP/perlin-base.bin")" = 6759680
-          cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-candidate.bin"
-          echo 'PERLIN_REPLAY=1689920 bit-identical f32 outputs (including untouched tail sentinels)'
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-util-tests"
-          (cd candidate && cargo +"$RUST_VERSION" test --locked -p pumpkin-util --lib -- --test-threads=1) \
-            | tee "$RUNNER_TEMP/perlin-util-tests.txt"
-          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/perlin-util-tests.txt"
-          (cd candidate && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
-      - name: Verify both farmland regressions, including the Java packet path
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib farmland_ -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/farmland-regressions.txt"
-          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/farmland-regressions.txt"
-          grep -E '^test .*farmland_conversions_lift_only_overlapping_entities \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
-          grep -E '^test .*farmland_tools_follow_vanilla_offhand_priority \.\.\. ok$' "$RUNNER_TEMP/farmland-regressions.txt"
-      - name: Verify all three tripwire regressions with farmland present
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::redstone::tripwire::tests::tripwire_ -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -E '^test .*tripwire_recheck_uses_current_shape \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -E '^test .*tripwire_shears_wear \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
-          grep -E '^test .*tripwire_shears_disarm_precedes_removal \.\.\. ok$' "$RUNNER_TEMP/tripwire-candidate.txt"
-      - name: Verify the shulker regression on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::entities::shulker_box::shulker_event_parity::shulker_same_tick_events_from_first_and_last_viewers -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/shulker-regression.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/shulker-regression.txt"
-          grep -E '^test .*shulker_same_tick_events_from_first_and_last_viewers \.\.\. ok$' "$RUNNER_TEMP/shulker-regression.txt"
-      - name: Verify the cushion regression on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::cushion::cushion_sound_parity::cushion_get_up_only_on_live_audible_dismount -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/cushion-regression.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cushion-regression.txt"
-          grep -E '^test .*cushion_get_up_only_on_live_audible_dismount \.\.\. ok$' "$RUNNER_TEMP/cushion-regression.txt"
-      - name: Verify armor stand direct-fire parity on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::armor_stand::armor_stand_fire_parity::armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/armor-stand-candidate.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/armor-stand-candidate.txt"
-          grep -E '^test .*armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold \.\.\. ok$' "$RUNNER_TEMP/armor-stand-candidate.txt"
-      - name: Verify painting wall-support parity on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib entity::decoration::painting::support_parity::periodic_painting_wall_support_matches_vanilla -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/painting-candidate.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/painting-candidate.txt"
-          grep -E '^test .*periodic_painting_wall_support_matches_vanilla \.\.\. ok$' "$RUNNER_TEMP/painting-candidate.txt"
-      - name: Verify live and orphan moving piston use on the assembled candidate
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib block::blocks::piston::piston_extension::vanilla_moving_piston::use_removes_only_moving_piston_without_block_entity -- --test-threads=1 \
-            | tee "$RUNNER_TEMP/orphan-moving-piston.txt"
-          grep -E '^test .*use_removes_only_moving_piston_without_block_entity \.\.\. ok$' "$RUNNER_TEMP/orphan-moving-piston.txt"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/orphan-moving-piston.txt"
-      - name: Verify generated plugin API and dispatch coverage
-        working-directory: candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +"$RUST_VERSION" run --locked -p pumpkin-codegen -- api check
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-api-compiler coverage::tests::dispatch_inventory
-      - name: Independently build both release executables with identical options
+          cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-parity.bin"
+          cmp "$RUNNER_TEMP/perlin-perlin.bin" "$RUNNER_TEMP/perlin-integrated.bin"
+          if cmp -s "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-perlin.bin"; then
+            echo 'The Perlin variant reproduced the base output; the patch subset is not doing what it claims.' >&2; exit 1
+          fi
+          echo 'PERLIN_REPLAY=parity equals base, perlin-only equals integrated, both differ from each other'
+      - name: Independently build four release executables with identical options
         shell: bash
         run: |
           set -euo pipefail
           rustc +"$RUST_VERSION" -vV
-          for tree in base candidate; do
+          for tree in base parity perlin integrated; do
             src_root="$GITHUB_WORKSPACE/$tree"
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-target-$tree"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-split-target-$tree"
             test ! -e "$CARGO_TARGET_DIR"
-            messages="$RUNNER_TEMP/perlin-cargo-$tree.jsonl"
+            messages="$RUNNER_TEMP/split-cargo-$tree.jsonl"
             if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
               --message-format=json-render-diagnostics) > "$messages"; then
               jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
@@ -210,33 +153,27 @@ jobs:
             test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
             test -x "$exe"
             install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$tree"
-            sha256sum "$RUNNER_TEMP/pumpkin-$tree"
             (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
-          if cmp -s "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate"; then
-            echo 'Identical release executables cannot show an independent source comparison.' >&2
-            exit 1
-          fi
-      - name: Check two full inventories and isolated player lifecycle diagnostics
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated
+          test "$(sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated | awk '{print $1}' | sort -u | wc -l)" = 4
+      - name: Check the full inventory and isolated lifecycle diagnostics on all four builds
         shell: bash
-        working-directory: candidate
         run: |
           set -euo pipefail
-          for tree in base candidate; do
+          for tree in base parity perlin integrated; do
             ret=0
-            timeout 600s "$RUNNER_TEMP/pumpkin-$tree" --tests \
-              --universe "$RUNNER_TEMP/perlin-gametest-$tree" \
-              --report "$RUNNER_TEMP/perlin-gametest-$tree.xml" \
-              --packs assets/tests/worldgen-datapacks || ret=$?
+            ( cd "$GITHUB_WORKSPACE/$tree" && timeout 600s "$RUNNER_TEMP/pumpkin-$tree" --tests \
+              --universe "$RUNNER_TEMP/split-gametest-$tree" \
+              --report "$RUNNER_TEMP/split-gametest-$tree.xml" \
+              --packs assets/tests/worldgen-datapacks ) || ret=$?
             printf '%s\n' "$ret" > "$RUNNER_TEMP/full-exit-$tree.txt"
             printf 'FULL_WORLD_EXIT=%s:%s\n' "$tree" "$ret"
-          done
-          for tree in base candidate; do
             ret=0
-            timeout 180s "$RUNNER_TEMP/pumpkin-$tree" --tests pumpkin:simulated_player_lifecycle \
-              --repeatCount 20 --universe "$RUNNER_TEMP/perlin-lifecycle-$tree" \
-              --report "$RUNNER_TEMP/perlin-lifecycle-$tree.xml" \
-              --packs assets/tests/worldgen-datapacks > "$RUNNER_TEMP/lifecycle-$tree.log" 2>&1 || ret=$?
+            ( cd "$GITHUB_WORKSPACE/$tree" && timeout 180s "$RUNNER_TEMP/pumpkin-$tree" --tests pumpkin:simulated_player_lifecycle \
+              --repeatCount 20 --universe "$RUNNER_TEMP/split-lifecycle-$tree" \
+              --report "$RUNNER_TEMP/split-lifecycle-$tree.xml" \
+              --packs assets/tests/worldgen-datapacks > "$RUNNER_TEMP/lifecycle-$tree.log" 2>&1 ) || ret=$?
             printf '%s\n' "$ret" > "$RUNNER_TEMP/lifecycle-exit-$tree.txt"
             printf 'LIFECYCLE_DIAGNOSTIC_EXIT=%s:%s\n' "$tree" "$ret"
             sed -E 's/\x1b\[[0-9;]*[mK]//g' "$RUNNER_TEMP/lifecycle-$tree.log" | grep -E 'simulated_player_lifecycle|GameTests complete' || true
@@ -247,9 +184,10 @@ jobs:
           from xml.etree import ElementTree as xml
           from collections import Counter
           root = Path(os.environ['RUNNER_TEMP'])
+          trees = ('base', 'parity', 'perlin', 'integrated')
           cases, errors = {}, []
-          for tree in ('base', 'candidate'):
-              world = root / f'perlin-gametest-{tree}.xml'
+          for tree in trees:
+              world = root / f'split-gametest-{tree}.xml'
               exit_code = (root / f'full-exit-{tree}.txt').read_text().strip()
               try:
                   suite = xml.parse(world).getroot()
@@ -271,12 +209,14 @@ jobs:
               if (diagnostic_exit != '0' or counts != {'passed':20}
                       or 'GameTests complete runs=20 required_failures=0 optional_failures=0' not in diagnostic):
                   errors.append(f'{tree}: isolated lifecycle gate failed')
-          if cases.get('base') != cases.get('candidate'):
-              errors.append('mismatched full world inventory')
+          reference = cases.get('base')
+          for tree in trees[1:]:
+              if cases.get(tree) != reference:
+                  errors.append(f'{tree}: full world inventory differs from base')
           if errors:
               raise SystemExit('; '.join(errors))
           PY
-      - name: Prepare pinned stock releases and instrumented loopback clients
+      - name: Prepare pinned client inputs and the shared world fixture
         working-directory: harness
         shell: bash
         run: |
@@ -284,27 +224,21 @@ jobs:
           uname -srm
           lscpu -e=CPU,CORE,SOCKET,ONLINE
           if test -r /sys/fs/cgroup/cpu.max; then cat /sys/fs/cgroup/cpu.max; fi
-          out="$RUNNER_TEMP/runtime-matrix"
+          out="$RUNNER_TEMP/split-runtime"
           mkdir "$out"
-          python3 prepare_runtime_verification.py "$out/assets" \
-            --base "$RUNNER_TEMP/pumpkin-base" --candidate "$RUNNER_TEMP/pumpkin-candidate"
-          sha256sum "$RUNNER_TEMP/pumpkin-base" "$RUNNER_TEMP/pumpkin-candidate" "$out/assets/swarm"
+          python3 prepare_split_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated "$out/assets/swarm"
           cat "$out/assets/builds.json"
-      - name: Measure first-use, fresh-save, and reused-save startup in balanced order
-        working-directory: harness
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/runtime-matrix"
-          python3 benchmark_startup.py "$out/assets/builds.json" "$out/startup" \
-            --cpus 1 --repeat 4 --balanced --discard-worlds
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
       - name: Measure sustained active clients and recovery in balanced order
         working-directory: harness
         shell: bash
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/runtime-matrix"
+          out="$RUNNER_TEMP/split-runtime"
           python3 benchmark_sustained.py "$out/assets/builds.json" "$out/assets/swarm" "$out/sustained" \
-            --bots 50 100 --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
+            --fixture "$out/fixture" --bots 50 100 --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
             --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
       # No releases, deploys, artifact publication, secrets or write permissions.
