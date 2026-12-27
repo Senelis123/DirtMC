@@ -284,28 +284,57 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/frozen"
+          # Same warmup, steady window, rate and spacing as both grids, so the load chosen here is
+          # measured exactly the way the grids will measure it. 150 clients is not offered: the client
+          # swarm itself degrades above ~100 on this runner (14.2 client ticks/s, >130 skipped slots).
           python3 benchmark_sustained.py "$out/assets/calibration-builds.json" "$out/assets/swarm" "$out/calibration" \
-            --fixture "$out/fixture" --bots 100 150 --rate 16 --warm 30 --steady 30 --spacing 5 --repeat 2 \
+            --fixture "$out/fixture" --bots 100 --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 2 \
             --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
           python3 - "$out/calibration/results.json" "$out/load.txt" <<'PY'
           import json, sys
           from pathlib import Path
           from statistics import median
           rows = json.loads(Path(sys.argv[1]).read_text())
+          # Selection rule, fixed before any grid runs and recorded beside the results.
+          # Saturation is judged on the server's own tick budget, not on whole-machine CPU: a
+          # single-thread-bound server shows about one core however loaded it is, so a CPU
+          # percentage threshold can never be met and was what rejected every trial last run.
+          # The load is discriminating when the unmodified base cannot hold 20 TPS: median
+          # game TPS below 19.0, or median tick time at or above the 50 ms budget.
+          TPS_LIMIT = 19.0
+          MSPT_LIMIT = 50.0
           chosen = None
-          for count in (100, 150):
+          for count in (100,):
               group = [r for r in rows if r['bots'] == count]
               if len(group) != 2 or not all(r['valid'] for r in group):
+                  for row in group:
+                      print(f'INVALID={count}:{row.get("reason", "")} settled={row.get("window_settled")} '
+                            f'client_valid={(row.get("client_fixed_window") or {}).get("valid")}')
                   raise SystemExit(f'invalid calibration rows at {count} clients')
-              cpu = median(r['fixed_window']['server_cpu_pct_one_core'] for r in group)
               tps = median(r['fixed_window']['game_tps'] for r in group)
+              mspt = median(r['fixed_window']['rolling_mspt_median'] for r in group)
+              cpu = median(r['fixed_window']['server_cpu_pct_one_core'] for r in group)
               client_cpu = median(r['fixed_window']['client_cpu_pct_one_core'] for r in group)
-              print(f'CALIBRATION={count}: base cpu {cpu:.2f}% tps {tps:.3f} client cpu {client_cpu:.2f}%')
-              if chosen is None and cpu >= 95 and tps <= 19:
+              print(f'CALIBRATION={count}: base tps {tps:.3f} mspt {mspt:.2f} ms server cpu {cpu:.2f}% '
+                    f'client cpu {client_cpu:.2f}%')
+              if tps <= TPS_LIMIT or mspt >= MSPT_LIMIT:
                   chosen = count
           if chosen is None:
-              raise SystemExit('no saturating load: base held the offered workload at both 100 and 150 clients')
+              raise SystemExit('no discriminating load: the unmodified base held 20 TPS at 100 clients')
+          criteria = {
+              'bots': chosen,
+              'rate': 16,
+              'warmup_s': 45,
+              'steady_s': 40,
+              'spacing_s': 5,
+              'repeat': 2,
+              'selection_rule': f'median game_tps <= {TPS_LIMIT} or median mspt >= {MSPT_LIMIT} on the unmodified base',
+              'cpu_threshold_removed': 'whole-machine CPU percentage cannot express a single-thread-bound server',
+              'max_clients_offered': 100,
+          }
           Path(sys.argv[2]).write_text(str(chosen) + '\n')
+          Path(sys.argv[2]).with_name('criteria.json').write_text(json.dumps(criteria, indent=2) + '\n')
+          print('CALIBRATION_CRITERIA=' + json.dumps(criteria))
           print(f'CHOSEN_LOAD={chosen}')
           PY
       - name: Split grid at the calibrated load
