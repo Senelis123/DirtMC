@@ -36,11 +36,11 @@
 +        world
 +    }
 +
-+    fn write(world: &World, pos: BlockPos, block: &'static Block) {
++    fn write(world: &Arc<World>, pos: BlockPos, block: &'static Block) {
 +        world.set_block_state(&pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
 +    }
 +
-+    fn set_moisture(world: &World, moisture: u8) {
++    fn set_moisture(world: &Arc<World>, moisture: u8) {
 +        world.set_block_state(
 +            &SOIL,
 +            FarmlandProperties { moisture }.to_state_id(&Block::FARMLAND),
