@@ -461,10 +461,9 @@ pub(super) async fn test_suspicious_blocks_break_when_they_land(
         .then_wait_until(move |test| async move {
             test.assert_block_present(&sand.down().down().down().down(), &Block::SAND)
                 .await?;
-            test.assert_entity_not_present("minecraft:falling_block")
-                .await
-        })
-        .then_execute(move |test| async move {
+            // The brushable block breaks when its falling block lands. Require the
+            // column to be clear inside the wait, so a landing that is still being
+            // resolved on the next tick cannot race the one-shot step below.
             for y in 1..=5 {
                 test.assert_block_not_present(
                     &BlockPos::new(suspicious.0.x, y, suspicious.0.z),
@@ -472,6 +471,10 @@ pub(super) async fn test_suspicious_blocks_break_when_they_land(
                 )
                 .await?;
             }
+            test.assert_entity_not_present("minecraft:falling_block")
+                .await
+        })
+        .then_execute(move |test| async move {
             test.assert_item_entity_not_present(
                 "minecraft:suspicious_sand",
                 &suspicious.down(),
