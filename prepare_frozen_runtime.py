@@ -3,10 +3,13 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 import tarfile
+import urllib.error
 import urllib.request
 
 PUMPKIN_RELEASE = '0.3.1+26.4.1-26.70'
@@ -62,16 +65,41 @@ def unpack(archive, directory):
     subprocess.run(['tar', '-xf', str(archive), '-C', str(directory), '--no-same-owner'], check=True)
 
 
+def api_headers():
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+    return {'Authorization': 'Bearer ' + token} if token else {}
+
+
 def release_json(repo, tag='latest'):
     endpoint = ('latest' if tag == 'latest' else f'tags/{tag}')
     url = f'https://api.github.com/repos/{repo}/releases/{endpoint}'
-    with urllib.request.urlopen(url, timeout=15) as response:
-        return json.load(response)
+    # The runner shares its IP with the rest of the pool, so an unauthenticated call to the API runs
+    # into the 60-per-hour limit and used to fail the whole run (run 52170053368 died exactly there,
+    # before any benchmark work). Use the job token when the workflow provides it, retry a couple of
+    # times, and if the API still refuses, say so and carry on with the pinned releases: a newer
+    # release is recorded with the results, it does not stop the series.
+    last = None
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers=api_headers())
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            last = error
+            if error.code not in (403, 429):
+                raise
+            time.sleep(3 * (attempt + 1))
+    print(f'RELEASE_CHECK=unavailable ({last}); continuing with the pinned releases')
+    return None
 
 
 def check_current_inputs():
     for repo, expected in [('Pumpkin-MC/Pumpkin', PUMPKIN_RELEASE), ('ellipog/calcite', CALCITE_RELEASE)]:
         release = release_json(repo)
+        if release is None:
+            # Rate limited: the pinned releases are already fixed and their digests are checked below
+            # when the assets are fetched, so continue instead of failing the whole series.
+            continue
         if release['tag_name'] != expected:
             raise RuntimeError(f'{repo} latest stable is now {release["tag_name"]}; recheck protocol and update pins first')
         expected_digests = {f: ('sha256:' + d) for r, _, f, d in INPUTS if r == repo}
