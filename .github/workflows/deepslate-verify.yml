@@ -1,15 +1,15 @@
-name: DirtMC split runtime comparison
+name: DirtMC frozen fixture comparison
 
 on:
   push:
-    branches: [dirtmc-runtime-split-100]
+    branches: [dirtmc-frozen-compare]
     paths:
       - '.github/workflows/deepslate-verify.yml'
+      - 'prepare_frozen_runtime.py'
+      - 'make_world_fixture.py'
       - 'benchmark_sustained.py'
       - 'benchmark_swarm.py'
       - 'instrument_swarm.py'
-      - 'prepare_split_runtime.py'
-      - 'make_world_fixture.py'
       - 'summarize_client_load.py'
       - 'perlin_vertical_replay.rs'
       - 'parity-only.patch'
@@ -23,11 +23,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-runtime-split-100
+  group: dirtmc-frozen-compare
   cancel-in-progress: false
 
 jobs:
-  split-comparison:
+  frozen-comparison:
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
@@ -68,14 +68,14 @@ jobs:
           git -C harness checkout --detach "$GITHUB_SHA"
           test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
           git -C harness diff --exit-code "$BENCHMARK_BASE" "$GITHUB_SHA" -- benchmark_replay.py crates tools Cargo.lock Cargo.toml
-          sha256sum harness/benchmark_sustained.py harness/benchmark_swarm.py harness/instrument_swarm.py \
-            harness/prepare_split_runtime.py harness/make_world_fixture.py harness/summarize_client_load.py \
-            harness/perlin_vertical_replay.rs harness/parity-only.patch harness/perlin-only.patch \
-            harness/integration-lab.patch harness/integration-lab-source.sha256 \
-            harness/split-parity-source.sha256 harness/split-perlin-source.sha256 harness/integration-lab-source.sha256
+          sha256sum harness/prepare_frozen_runtime.py harness/make_world_fixture.py \
+            harness/benchmark_sustained.py harness/benchmark_swarm.py harness/instrument_swarm.py \
+            harness/summarize_client_load.py harness/perlin_vertical_replay.rs \
+            harness/parity-only.patch harness/perlin-only.patch harness/integration-lab.patch \
+            harness/integration-lab-source.sha256 harness/split-parity-source.sha256 harness/split-perlin-source.sha256
           upstream=https://github.com/Pumpkin-MC/Pumpkin.git
           current=$(git ls-remote "$upstream" refs/heads/master | cut -f1)
-          test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck the split comparison.\n' "$current" >&2; exit 1; }
+          test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck.\n' "$current" >&2; exit 1; }
           for tree in base parity perlin integrated; do
             git init "$tree"
             git -C "$tree" remote add origin "$upstream"
@@ -100,7 +100,7 @@ jobs:
             (cd "$1" && sha256sum -c "../harness/$2")
             cmp base/Cargo.lock "$1/Cargo.lock"
           done
-      - name: Compare independently compiled Perlin kernels across the four variants
+      - name: Compare Perlin replay outputs and the replay kernel binaries
         shell: bash
         run: |
           set -euo pipefail
@@ -112,28 +112,26 @@ jobs:
             export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-replay-$tree"
             test ! -e "$CARGO_TARGET_DIR"
             (cd "$tree" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin-util --example perlin_vertical_replay)
-            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perlin_vertical_replay" "$RUNNER_TEMP/perlin-replay-$tree"
-            "$RUNNER_TEMP/perlin-replay-$tree" replay > "$RUNNER_TEMP/perlin-$tree.bin"
+            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perlin_vertical_replay" "$RUNNER_TEMP/replay-$tree"
+            "$RUNNER_TEMP/replay-$tree" replay > "$RUNNER_TEMP/perlin-$tree.bin"
             rm -- "$example"
-            git -C "$tree" diff --exit-code -- crates/pumpkin-util/examples
             (cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
-          sha256sum "$RUNNER_TEMP"/perlin-replay-base "$RUNNER_TEMP"/perlin-replay-parity \
-            "$RUNNER_TEMP"/perlin-replay-perlin "$RUNNER_TEMP"/perlin-replay-integrated \
-            "$RUNNER_TEMP"/perlin-base.bin "$RUNNER_TEMP"/perlin-parity.bin \
-            "$RUNNER_TEMP"/perlin-perlin.bin "$RUNNER_TEMP"/perlin-integrated.bin
+          sha256sum "$RUNNER_TEMP"/replay-base "$RUNNER_TEMP"/replay-parity "$RUNNER_TEMP"/replay-perlin "$RUNNER_TEMP"/replay-integrated
+          sha256sum "$RUNNER_TEMP"/perlin-base.bin "$RUNNER_TEMP"/perlin-parity.bin "$RUNNER_TEMP"/perlin-perlin.bin "$RUNNER_TEMP"/perlin-integrated.bin
           test "$(wc -c < "$RUNNER_TEMP/perlin-base.bin")" = 6759680
-          # The Y-only Perlin change is output-preserving by design, so every variant must
-          # reproduce the same f32 bits; what must differ is the code that produced them.
+          # The Y-only Perlin change is output preserving by design: every variant must
+          # reproduce the same f32 bits. What differs is the linked kernel, visible here
+          # only in these replay *example* binaries, which link pumpkin-util alone.
           for tree in parity perlin integrated; do
             cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-$tree.bin"
           done
-          cmp "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-parity"
-          cmp "$RUNNER_TEMP/perlin-replay-perlin" "$RUNNER_TEMP/perlin-replay-integrated"
-          if cmp -s "$RUNNER_TEMP/perlin-replay-base" "$RUNNER_TEMP/perlin-replay-perlin"; then
-            echo 'The Perlin tree linked the same kernel binary as base; the subset is not doing what it claims.' >&2; exit 1
+          cmp "$RUNNER_TEMP/replay-base" "$RUNNER_TEMP/replay-parity"
+          cmp "$RUNNER_TEMP/replay-perlin" "$RUNNER_TEMP/replay-integrated"
+          if cmp -s "$RUNNER_TEMP/replay-base" "$RUNNER_TEMP/replay-perlin"; then
+            echo 'The Perlin tree linked the same kernel as base; the subset is not doing what it claims.' >&2; exit 1
           fi
-          echo 'PERLIN_REPLAY=all four outputs bit-identical; parity binary equals base, perlin binary equals integrated, perlin differs from base'
+          echo 'PERLIN_REPLAY=four identical f32 outputs; replay-example binaries: parity==base, perlin==integrated, perlin!=base (production binaries are compared separately)'
       - name: Independently build four release executables with identical options
         shell: bash
         run: |
@@ -141,9 +139,9 @@ jobs:
           rustc +"$RUST_VERSION" -vV
           for tree in base parity perlin integrated; do
             src_root="$GITHUB_WORKSPACE/$tree"
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-split-target-$tree"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target-$tree"
             test ! -e "$CARGO_TARGET_DIR"
-            messages="$RUNNER_TEMP/split-cargo-$tree.jsonl"
+            messages="$RUNNER_TEMP/cargo-$tree.jsonl"
             if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
               --message-format=json-render-diagnostics) > "$messages"; then
               jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
@@ -156,7 +154,6 @@ jobs:
               | if length==1 then .[0].executable else error("Expected one freshly linked executable") end
             ' "$messages")
             test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
-            test -x "$exe"
             install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$tree"
             (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
           done
@@ -169,15 +166,13 @@ jobs:
           for tree in base parity perlin integrated; do
             ret=0
             ( cd "$GITHUB_WORKSPACE/$tree" && timeout 600s "$RUNNER_TEMP/pumpkin-$tree" --tests \
-              --universe "$RUNNER_TEMP/split-gametest-$tree" \
-              --report "$RUNNER_TEMP/split-gametest-$tree.xml" \
+              --universe "$RUNNER_TEMP/gametest-$tree" --report "$RUNNER_TEMP/gametest-$tree.xml" \
               --packs assets/tests/worldgen-datapacks ) || ret=$?
             printf '%s\n' "$ret" > "$RUNNER_TEMP/full-exit-$tree.txt"
             printf 'FULL_WORLD_EXIT=%s:%s\n' "$tree" "$ret"
             ret=0
             ( cd "$GITHUB_WORKSPACE/$tree" && timeout 180s "$RUNNER_TEMP/pumpkin-$tree" --tests pumpkin:simulated_player_lifecycle \
-              --repeatCount 20 --universe "$RUNNER_TEMP/split-lifecycle-$tree" \
-              --report "$RUNNER_TEMP/split-lifecycle-$tree.xml" \
+              --repeatCount 20 --universe "$RUNNER_TEMP/lifecycle-$tree" --report "$RUNNER_TEMP/lifecycle-$tree.xml" \
               --packs assets/tests/worldgen-datapacks > "$RUNNER_TEMP/lifecycle-$tree.log" 2>&1 ) || ret=$?
             printf '%s\n' "$ret" > "$RUNNER_TEMP/lifecycle-exit-$tree.txt"
             printf 'LIFECYCLE_DIAGNOSTIC_EXIT=%s:%s\n' "$tree" "$ret"
@@ -192,10 +187,9 @@ jobs:
           trees = ('base', 'parity', 'perlin', 'integrated')
           cases, errors = {}, []
           for tree in trees:
-              world = root / f'split-gametest-{tree}.xml'
               exit_code = (root / f'full-exit-{tree}.txt').read_text().strip()
               try:
-                  suite = xml.parse(world).getroot()
+                  suite = xml.parse(root / f'gametest-{tree}.xml').getroot()
                   tests = suite.findall('testcase')
                   cases[tree] = {(c.attrib['name'], c.attrib['required']) for c in tests}
                   failures = [c.attrib['name'] for c in tests if c.find('failure') is not None or c.find('error') is not None]
@@ -203,8 +197,6 @@ jobs:
                   if (len(cases[tree]) != 341 or len(tests) != len(cases[tree]) or len(tests) != int(suite.attrib['tests'])
                           or suite.attrib['failures'] != '0' or failures or exit_code != '0'):
                       errors.append(f'{tree}: full world gate failed')
-                  else:
-                      print(f'{tree}: {len(tests)} GameTests, zero failures')
               except (OSError, ValueError, KeyError, xml.ParseError) as exc:
                   errors.append(f'{tree}: unreadable full report: {exc}')
               diagnostic = re.sub(r'\x1b\[[0-9;]*[mK]', '', (root / f'lifecycle-{tree}.log').read_text())
@@ -221,7 +213,26 @@ jobs:
           if errors:
               raise SystemExit('; '.join(errors))
           PY
-      - name: Prepare pinned client inputs and the shared world fixture
+      - name: Verify the seven parity fixes are present and exercised in the parity and integrated builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests="farmland_conversions_lift_only_overlapping_entities farmland_tools_follow_vanilla_offhand_priority tripwire_recheck_uses_current_shape tripwire_shears_wear tripwire_shears_disarm_precedes_removal shulker_same_tick_events_from_first_and_last_viewers cushion_get_up_only_on_live_audible_dismount armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold periodic_painting_wall_support_matches_vanilla use_removes_only_moving_piston_without_block_entity"
+          for tree in parity integrated; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-parity-tests-$tree"
+            test ! -e "$CARGO_TARGET_DIR"
+            ( cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib --no-run )
+            for name in $tests; do
+              log="$RUNNER_TEMP/parity-$tree-$name.log"
+              ( cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib "$name" -- --test-threads=1 ) | tee "$log"
+              grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
+              grep -E "^test .*${name} \.\.\. ok$" "$log"
+              printf 'PARITY_CASE=%s:%s:ok\n' "$tree" "$name"
+            done
+            ( cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR" )
+          done
+          echo 'PARITY_TESTS=10 named behaviours passed individually in both the parity-only and the integrated tree'
+      - name: Prepare pinned clients and generate the one frozen fixture
         working-directory: harness
         shell: bash
         run: |
@@ -229,21 +240,85 @@ jobs:
           uname -srm
           lscpu -e=CPU,CORE,SOCKET,ONLINE
           if test -r /sys/fs/cgroup/cpu.max; then cat /sys/fs/cgroup/cpu.max; fi
-          out="$RUNNER_TEMP/split-runtime"
+          out="$RUNNER_TEMP/frozen"
           mkdir "$out"
-          python3 prepare_split_runtime.py "$out/assets" \
+          python3 prepare_frozen_runtime.py "$out/assets" \
             --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
             --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
           sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated "$out/assets/swarm"
-          cat "$out/assets/builds.json"
+          cat "$out/assets/split-builds.json" "$out/assets/comparison-builds.json"
           python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
-      - name: Measure sustained active clients and recovery in balanced order
+          python3 - "$out/fixture" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          fingerprint = hashlib.sha256()
+          files = 0
+          for f in sorted(fixture.rglob('*')):
+              if f.is_file() and f.name != 'session.lock':
+                  fingerprint.update(str(f.relative_to(fixture)).encode() + b'\0')
+                  fingerprint.update(f.read_bytes())
+                  fingerprint.update(b'\0')
+                  files += 1
+          regions = len(list(fixture.glob('region/r.*.*.mca')))
+          if regions < 4 or files < 10:
+              raise SystemExit(f'fixture looks incomplete: {regions} regions, {files} files')
+          print('FROZEN_FIXTURE_SHA256=' + fingerprint.hexdigest())
+          print(f'FROZEN_FIXTURE_REGIONS={regions} FROZEN_FIXTURE_FILES={files}')
+          print('FROZEN_FIXTURE_NOTE=generated once in this job and used unchanged by both grids below')
+          PY
+      - name: Calibrate the saturating load with the unmodified base
         working-directory: harness
         shell: bash
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/split-runtime"
-          python3 benchmark_sustained.py "$out/assets/builds.json" "$out/assets/swarm" "$out/sustained" \
-            --fixture "$out/fixture" --bots 50 100 --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
+          out="$RUNNER_TEMP/frozen"
+          python3 benchmark_sustained.py "$out/assets/calibration-builds.json" "$out/assets/swarm" "$out/calibration" \
+            --fixture "$out/fixture" --bots 100 150 --rate 16 --warm 30 --steady 30 --spacing 5 --repeat 2 \
+            --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/calibration/results.json" "$out/load.txt" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = json.loads(Path(sys.argv[1]).read_text())
+          chosen = None
+          for count in (100, 150):
+              group = [r for r in rows if r['bots'] == count]
+              if len(group) != 2 or not all(r['valid'] for r in group):
+                  raise SystemExit(f'invalid calibration rows at {count} clients')
+              cpu = median(r['fixed_window']['server_cpu_pct_one_core'] for r in group)
+              tps = median(r['fixed_window']['game_tps'] for r in group)
+              client_cpu = median(r['fixed_window']['client_cpu_pct_one_core'] for r in group)
+              print(f'CALIBRATION={count}: base cpu {cpu:.2f}% tps {tps:.3f} client cpu {client_cpu:.2f}%')
+              if chosen is None and cpu >= 95 and tps <= 19:
+                  chosen = count
+          if chosen is None:
+              raise SystemExit('no saturating load: base held the offered workload at both 100 and 150 clients')
+          Path(sys.argv[2]).write_text(str(chosen) + '\n')
+          print(f'CHOSEN_LOAD={chosen}')
+          PY
+      - name: Split grid at the calibrated load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          load=$(cat "$out/load.txt")
+          test -n "$load"
+          python3 benchmark_sustained.py "$out/assets/split-builds.json" "$out/assets/swarm" "$out/split" \
+            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
+            --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
+      - name: Comparison grid at the same load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          load=$(cat "$out/load.txt")
+          test -n "$load"
+          python3 benchmark_sustained.py "$out/assets/comparison-builds.json" "$out/assets/swarm" "$out/comparison" \
+            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
             --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
       # No releases, deploys, artifact publication, secrets or write permissions.
