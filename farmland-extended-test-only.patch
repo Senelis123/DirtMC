@@ -1,0 +1,174 @@
+--- a/crates/pumpkin-core/src/block/blocks/farmland.rs
++++ b/crates/pumpkin-core/src/block/blocks/farmland.rs
+@@ -247,3 +247,171 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod vanilla_farmland_extended {
++    use super::*;
++    use crate::entity::{ai::test_support, r#type::from_type};
++    use pumpkin_data::{
++        block_properties::WhiteWoolSlabLikeProperties,
++        entity::EntityType,
++        game_rules::{GameRule, GameRuleValue},
++    };
++    use pumpkin_world::chunk::ChunkData;
++    use uuid::Uuid;
++
++    const SOIL: BlockPos = BlockPos::new(8, 64, 8);
++
++    fn setup(folder: &tempfile::TempDir) -> Arc<World> {
++        let world = test_support::world(folder);
++        let chunk = SOIL.chunk_position();
++        world
++            .level
++            .insert_loaded_chunk(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
++        *world.active_chunks.write().unwrap() = Arc::new(std::iter::once(chunk).collect());
++        test_support::load_entities(&world, chunk);
++        assert!(world.set_game_rule(&GameRule::RandomTickSpeed, GameRuleValue::Int(0)));
++        world.set_block_state(
++            &SOIL.down(),
++            Block::STONE.default_state.id,
++            BlockFlags::NOTIFY_ALL,
++        );
++        world
++    }
++
++    fn write(world: &World, pos: BlockPos, block: &'static Block) {
++        world.set_block_state(&pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
++    }
++
++    fn set_moisture(world: &World, moisture: u8) {
++        world.set_block_state(
++            &SOIL,
++            FarmlandProperties { moisture }.to_state_id(&Block::FARMLAND),
++            BlockFlags::NOTIFY_ALL,
++        );
++    }
++
++    fn expect(world: &World, moisture: u8) {
++        let (block, id) = world.get_block_and_state_id(&SOIL);
++        assert_eq!(block, &Block::FARMLAND);
++        assert_eq!(FarmlandProperties::from_state_id(id).moisture, moisture);
++    }
++
++    fn random_tick(world: &Arc<World>) {
++        FarmlandBlock.random_tick(RandomTickArgs {
++            world,
++            block: &Block::FARMLAND,
++            state_id: world.get_block_state_id(&SOIL),
++            position: &SOIL,
++        });
++    }
++
++    #[tokio::test]
++    async fn vanilla_water_edges_and_crop_protection() -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let world = setup(&folder);
++        let offset = |x, y, z| SOIL.offset(Vector3::new(x, y, z));
++        let inside = offset(4, 1, 4);
++        let outside = offset(-5, 0, 0);
++        let below = offset(4, -1, 4);
++        let logged = offset(-4, 0, 0);
++        set_moisture(&world, 0);
++        write(&world, inside, &Block::WATER);
++        random_tick(&world);
++        expect(&world, 7);
++        write(&world, inside, &Block::AIR);
++        write(&world, outside, &Block::WATER);
++        write(&world, below, &Block::WATER);
++        random_tick(&world);
++        expect(&world, 6);
++        write(&world, outside, &Block::AIR);
++        write(&world, below, &Block::AIR);
++        let mut props = WhiteWoolSlabLikeProperties::default(&Block::OAK_SLAB);
++        props.waterlogged = true;
++        world.set_block_state(
++            &logged,
++            props.to_state_id(&Block::OAK_SLAB),
++            BlockFlags::NOTIFY_ALL,
++        );
++        random_tick(&world);
++        expect(&world, 7);
++        write(&world, logged, &Block::AIR);
++        write(&world, SOIL.up(), &Block::WHEAT);
++        for moisture in (0..=6).rev() {
++            random_tick(&world);
++            expect(&world, moisture);
++        }
++        random_tick(&world);
++        expect(&world, 0);
++        write(&world, SOIL.up(), &Block::AIR);
++        random_tick(&world);
++        assert_eq!(world.get_block(&SOIL), &Block::DIRT);
++        world.level.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn vanilla_trample_guards_and_crop_displacement() -> Result<(), Box<dyn std::error::Error>>
++    {
++        let folder = tempfile::tempdir()?;
++        let world = setup(&folder);
++        set_moisture(&world, 7);
++        let foot = Vector3::new(8.5, 64.9375, 8.5);
++        let chicken = from_type(&EntityType::CHICKEN, foot, &world, Uuid::new_v4());
++        let zombie = from_type(&EntityType::ZOMBIE, foot, &world, Uuid::new_v4());
++        assert!(world.add_entity_silent(chicken.clone()));
++        assert!(world.add_entity_silent(zombie.clone()));
++        let land = |entity: &dyn EntityBase, fall_distance| {
++            FarmlandBlock.on_landed_upon(OnLandedUponArgs {
++                world: &world,
++                block: &Block::FARMLAND,
++                fall_distance,
++                entity,
++            })
++        };
++        let grief = |enabled| {
++            assert!(world.set_game_rule(&GameRule::MobGriefing, GameRuleValue::Bool(enabled)))
++        };
++        grief(true);
++        land(chicken.as_ref(), 1.5);
++        expect(&world, 7);
++        land(zombie.as_ref(), 0.5);
++        expect(&world, 7);
++        grief(false);
++        land(zombie.as_ref(), 1.5);
++        expect(&world, 7);
++        grief(true);
++        write(&world, SOIL.up(), &Block::WHEAT);
++        land(zombie.as_ref(), 1.5);
++        assert_eq!(world.get_block(&SOIL), &Block::DIRT);
++        assert_eq!(world.get_block(&SOIL.up()), &Block::AIR);
++        assert!((zombie.get_entity().pos.load().y - foot.y - 0.0625).abs() < 1e-6);
++        world.level.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn vanilla_delayed_conversion_after_cover_removed()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let world = setup(&folder);
++        let path = SOIL.offset(Vector3::new(4, 0, 0));
++        write(&world, path.down(), &Block::STONE);
++        set_moisture(&world, 7);
++        write(&world, path, &Block::DIRT_PATH);
++        for (pos, block) in [(SOIL, &Block::FARMLAND), (path, &Block::DIRT_PATH)] {
++            write(&world, pos.up(), &Block::STONE);
++            assert!(world.is_block_tick_scheduled(&pos, block));
++            write(&world, pos.up(), &Block::AIR);
++            assert!(world.is_block_tick_scheduled(&pos, block));
++        }
++        world.tick_chunks();
++        world.tick_chunks();
++        expect(&world, 7);
++        assert_eq!(world.get_block(&path), &Block::DIRT);
++        assert!(!world.is_block_tick_scheduled(&SOIL, &Block::FARMLAND));
++        assert!(!world.is_block_tick_scheduled(&path, &Block::DIRT_PATH));
++        world.level.shutdown().await;
++        Ok(())
++    }
++}
