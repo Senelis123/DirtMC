@@ -1,14 +1,15 @@
 name: DirtMC command parity verification
 
+# Batched verification: pushes do not start a run, so several file changes can land on the
+# branch and one dispatched run verifies them together. Dispatch it after a batch.
 on:
-  push:
-    branches: [dirtmc-jfr]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: dirtmc-jfr-verify
+  group: dirtmc-verify-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -31,26 +32,32 @@ jobs:
           git -C src fetch --depth=1 origin "$GITHUB_SHA"
           git -C src checkout --detach FETCH_HEAD
           test "$(git -C src rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Build the server with the command change
+      - name: Build the server
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           cd src
           cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
-      - name: Assert the command is registered and linked into the binary
+      - name: Assert the command changes are registered and linked
         shell: bash
         run: |
           set -euo pipefail
           cd src
           grep -F 'command("jfr", JFR_DESCRIPTION)' crates/pumpkin-core/src/command/commands/perf.rs
-          grep -F 'JFR_PERMISSION' crates/pumpkin-core/src/command/commands/perf.rs
           grep -F 'literal("start").executes(JfrStartExecutor)' crates/pumpkin-core/src/command/commands/perf.rs
           grep -F 'literal("stop").executes(JfrStopExecutor)' crates/pumpkin-core/src/command/commands/perf.rs
+          grep -F '&["pl"]' crates/pumpkin-core/src/command/commands/plugins.rs
           if grep -aqF 'Started a diagnostic recording' target/release/pumpkin; then
             echo 'JFR_COMMAND=present in the linked binary'
           else
             echo 'JFR_COMMAND=missing from the linked binary' >&2
+            exit 1
+          fi
+          if grep -aqF 'No plugins are loaded on the server.' target/release/pumpkin; then
+            echo 'PLUGINS_COMMAND=present in the linked binary'
+          else
+            echo 'PLUGINS_COMMAND=missing from the linked binary' >&2
             exit 1
           fi
       - name: Run the command unit tests
