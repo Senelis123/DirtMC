@@ -262,11 +262,20 @@ jobs:
                   fingerprint.update(f.read_bytes())
                   fingerprint.update(b'\0')
                   files += 1
-          regions = len(list(fixture.glob('region/r.*.*.mca')))
-          if regions < 4 or files < 10:
-              raise SystemExit(f'fixture looks incomplete: {regions} regions, {files} files')
+          # Calcite writes its overworld under world/dimensions/minecraft/overworld/region,
+          # Pumpkin writes world/region. Count either layout and require real chunk data.
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          if len(overworld) < 4 or files < 10:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} overworld regions of {len(regions)}, {files} files')
+          chunk_entries = 0
+          for r in overworld:
+              head = r.read_bytes()[:4096]
+              chunk_entries += sum(1 for i in range(1024) if head[i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if chunk_entries < 1024:
+              raise SystemExit(f'fixture has only {chunk_entries} chunk entries in {len(overworld)} overworld regions')
           print('FROZEN_FIXTURE_SHA256=' + fingerprint.hexdigest())
-          print(f'FROZEN_FIXTURE_REGIONS={regions} FROZEN_FIXTURE_FILES={files}')
+          print(f'FROZEN_FIXTURE_REGIONS={len(overworld)} FROZEN_FIXTURE_CHUNKS={chunk_entries} FROZEN_FIXTURE_FILES={files}')
           print('FROZEN_FIXTURE_NOTE=generated once in this job and used unchanged by both grids below')
           PY
       - name: Calibrate the saturating load with the unmodified base
