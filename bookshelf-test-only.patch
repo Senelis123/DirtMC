@@ -1,0 +1,248 @@
+--- a/crates/pumpkin-core/src/block/blocks/chiseled_bookshelf.rs
++++ b/crates/pumpkin-core/src/block/blocks/chiseled_bookshelf.rs
+@@ -202,6 +202,245 @@
+     use pumpkin_inventory::player::player_inventory::PlayerInventory;
+     use pumpkin_nbt::compound::NbtCompound;
+ 
++    struct VanillaBookShelfFixture {
++        _folder: tempfile::TempDir,
++        server: Arc<Server>,
++        world: Arc<World>,
++        reader: Arc<Player>,
++        _peer: tokio::io::DuplexStream,
++        pos: BlockPos,
++    }
++
++    impl VanillaBookShelfFixture {
++        async fn new() -> Result<Self, Box<dyn std::error::Error>> {
++            use pumpkin_world::chunk::ChunkData;
++            let folder = tempfile::tempdir()?;
++            let server = test_support::server(&folder).await?;
++            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++            let pos = BlockPos::new(6, 64, 6);
++            let chunk = pos.chunk_position();
++            world
++                .level
++                .loaded_chunks
++                .insert(chunk, ChunkData::empty_sync(0, 0));
++            *world.active_chunks.write().unwrap() = Arc::new(std::iter::once(chunk).collect());
++            test_support::load_entities(&world, chunk);
++            let (reader, peer) =
++                test_support::java_sound_recipient(&server, &world, "ShelfReader")?;
++            reader
++                .get_entity()
++                .set_pos(pos.to_centered_f64().add_raw(0., 2., 0.));
++            Ok(Self {
++                _folder: folder,
++                server,
++                world,
++                reader,
++                _peer: peer,
++                pos,
++            })
++        }
++
++        fn put(&self, face: pumpkin_data::block_properties::HorizontalFacing) {
++            use pumpkin_data::Block;
++            use pumpkin_world::world::BlockFlags;
++            self.world.set_block_state(
++                &self.pos,
++                Block::AIR.default_state.id,
++                BlockFlags::NOTIFY_ALL,
++            );
++            let mut props = ChiseledBookshelfLikeProperties::default(&Block::CHISELED_BOOKSHELF);
++            props.facing = face;
++            self.world.set_block_state(
++                &self.pos,
++                props.to_state_id(&Block::CHISELED_BOOKSHELF),
++                BlockFlags::NOTIFY_ALL,
++            );
++        }
++
++        fn use_book(
++            &self,
++            point: &crate::block::BlockHitResult<'_>,
++            held: &mut ItemStack,
++        ) -> BlockActionResult {
++            use pumpkin_data::{Block, data_component_impl::EquipmentSlot};
++            ChiseledBookshelfBlock.use_with_item(UseWithItemArgs {
++                server: &self.server,
++                world: &self.world,
++                block: &Block::CHISELED_BOOKSHELF,
++                position: &self.pos,
++                player: &self.reader,
++                hit: point,
++                item_stack: held,
++                equipment_slot: &EquipmentSlot::MAIN_HAND,
++            })
++        }
++
++        fn take(&self, point: &crate::block::BlockHitResult<'_>) -> BlockActionResult {
++            ChiseledBookshelfBlock.normal_use(NormalUseArgs {
++                server: &self.server,
++                world: &self.world,
++                block: &pumpkin_data::Block::CHISELED_BOOKSHELF,
++                position: &self.pos,
++                player: &self.reader,
++                hit: point,
++            })
++        }
++
++        fn direct_signal(&self, face: pumpkin_data::BlockDirection) -> Option<u8> {
++            ChiseledBookshelfBlock.get_comparator_output(GetComparatorOutputArgs {
++                world: &self.world,
++                block: &pumpkin_data::Block::CHISELED_BOOKSHELF,
++                state: self.world.get_block_state(&self.pos),
++                position: &self.pos,
++                direction: face,
++            })
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_bookshelf_all_faces_slots_and_held_item()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::block::BlockHitResult;
++        use pumpkin_data::{
++            BlockDirection, HorizontalFacingExt, block_properties::HorizontalFacing,
++        };
++        use pumpkin_util::math::vector3::Vector3;
++        let f = VanillaBookShelfFixture::new().await?;
++        for (face, back) in [
++            (HorizontalFacing::North, BlockDirection::South),
++            (HorizontalFacing::South, BlockDirection::North),
++            (HorizontalFacing::West, BlockDirection::East),
++            (HorizontalFacing::East, BlockDirection::West),
++        ] {
++            f.put(face);
++            let face_dir = face.to_block_direction();
++            let be = f.world.get_block_entity(&f.pos).ok_or("bookshelf entity")?;
++            let shelf = be
++                .as_any()
++                .downcast_ref::<ChiseledBookshelfBlockEntity>()
++                .ok_or("expected bookshelf")?;
++            assert_eq!(shelf.last_interacted_slot.load(Ordering::Relaxed), -1);
++            let mut side_book = ItemStack::new(2, &Item::BOOK);
++            let side = BlockHitResult {
++                face: &back,
++                cursor_pos: &Vector3::new(0.5, 0.75, 0.5),
++            };
++            assert!(f.use_book(&side, &mut side_book) == BlockActionResult::Pass);
++            assert_eq!(side_book.item_count, 2);
++            assert!(shelf.is_empty());
++            let cursor = |i: usize| {
++                let u = ((i % 3) as f32 + 0.5) / 3.0;
++                let y = if i < 3 { 0.75 } else { 0.25 };
++                match face {
++                    HorizontalFacing::North => Vector3::new(1.0 - u, y, 0.0),
++                    HorizontalFacing::South => Vector3::new(u, y, 1.0),
++                    HorizontalFacing::West => Vector3::new(0.0, y, u),
++                    HorizontalFacing::East => Vector3::new(1.0, y, 1.0 - u),
++                }
++            };
++            for i in 0..6 {
++                let point = BlockHitResult {
++                    face: &face_dir,
++                    cursor_pos: &cursor(i),
++                };
++                let mut book = ItemStack::new(2, &Item::BOOK);
++                assert!(f.use_book(&point, &mut book) == BlockActionResult::Success);
++                assert_eq!(book.item_count, 1);
++                assert_eq!(shelf.get_stack(i).get_item(), &Item::BOOK);
++                assert_eq!(shelf.get_stack(i).item_count, 1);
++                assert!(ChiseledBookshelfBlock::is_slot_used(
++                    ChiseledBookshelfLikeProperties::from_state_id(
++                        f.world.get_block_state_id(&f.pos)
++                    ),
++                    i
++                ));
++                assert_eq!(f.direct_signal(face_dir), Some(i as u8 + 1));
++            }
++            let last = BlockHitResult {
++                face: &face_dir,
++                cursor_pos: &cursor(5),
++            };
++            let mut extra = ItemStack::new(1, &Item::ENCHANTED_BOOK);
++            assert!(f.use_book(&last, &mut extra) == BlockActionResult::PassToDefaultBlockAction);
++            assert_eq!(extra.item_count, 1);
++            assert!(f.take(&last) == BlockActionResult::Success);
++            assert!(shelf.get_stack(5).is_empty());
++            assert!(!ChiseledBookshelfBlock::is_slot_used(
++                ChiseledBookshelfLikeProperties::from_state_id(f.world.get_block_state_id(&f.pos)),
++                5
++            ));
++            assert_eq!(f.direct_signal(face_dir), Some(6));
++            assert!(f.take(&last) == BlockActionResult::Consume);
++        }
++        f.world.level.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn vanilla_bookshelf_physical_comparator_keeps_last_slot()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::block::{BlockHitResult, entities::comparator::ComparatorBlockEntity};
++        use pumpkin_data::{
++            Block, BlockDirection,
++            block_properties::{ComparatorLikeProperties, HorizontalFacing},
++        };
++        use pumpkin_util::math::vector3::Vector3;
++        use pumpkin_world::world::BlockFlags;
++        let f = VanillaBookShelfFixture::new().await?;
++        let read_pos = f.pos.add(0, 0, 1);
++        f.world.set_block_state(
++            &read_pos.down(),
++            Block::STONE.default_state.id,
++            BlockFlags::NOTIFY_ALL,
++        );
++        f.put(HorizontalFacing::South);
++        let mut p = ComparatorLikeProperties::default(&Block::COMPARATOR);
++        p.facing = HorizontalFacing::North;
++        f.world.set_block_state(
++            &read_pos,
++            p.to_state_id(&Block::COMPARATOR),
++            BlockFlags::NOTIFY_ALL,
++        );
++        let comparator = f
++            .world
++            .get_block_entity(&read_pos)
++            .ok_or("comparator entity")?;
++        let comparator = comparator
++            .as_any()
++            .downcast_ref::<ComparatorBlockEntity>()
++            .ok_or("expected comparator")?;
++        let out = || comparator.output_signal.load(Ordering::Relaxed);
++        let run_ticks = || {
++            for _ in 0..4 {
++                f.world.tick_chunks();
++            }
++        };
++        let last = BlockHitResult {
++            face: &BlockDirection::South,
++            cursor_pos: &Vector3::new(5.0 / 6.0, 0.25, 1.0),
++        };
++        assert_eq!(out(), 0);
++        assert!(
++            f.use_book(&last, &mut ItemStack::new(1, &Item::BOOK)) == BlockActionResult::Success
++        );
++        run_ticks();
++        assert_eq!(out(), 6, "last slot is six at the physical comparator");
++        assert!(f.take(&last) == BlockActionResult::Success);
++        run_ticks();
++        assert_eq!(out(), 6, "taking the last book does not clear the output");
++        let first = BlockHitResult {
++            face: &BlockDirection::South,
++            cursor_pos: &Vector3::new(0.1, 0.75, 1.0),
++        };
++        assert!(
++            f.use_book(&first, &mut ItemStack::new(1, &Item::BOOK)) == BlockActionResult::Success
++        );
++        run_ticks();
++        assert_eq!(out(), 1, "next slot updates the physical comparator");
++        f.world.level.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn cancelled_book_drop_refunds_only_the_remainder_after_reload()
+     -> Result<(), Box<dyn std::error::Error>> {
