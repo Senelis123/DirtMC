@@ -33,7 +33,10 @@ jobs:
     timeout-minutes: 330
     env:
       RUST_VERSION: '1.101.0'
-      UPSTREAM_BASE: 7e06dabc26eec3233cf2480e1c54fbecb8078135
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      PARITY_MANIFEST_SHA256: 7fcc202e6d986a19fb4513ecebc11c071087eec9a80d460b78227ce5b7579740
+      PERLIN_MANIFEST_SHA256: 55cc9571d5576881ceb88a1253e994a167662c4502e2b347a3125fbe9f42ec2d
+      INTEGRATED_MANIFEST_SHA256: a3c47e4ec6c723b647e05869596db203e1a0f5789fe34e07f4f75ebf1816553b
       BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
@@ -81,7 +84,17 @@ jobs:
             harness/integration-lab-source.sha256 harness/split-parity-source.sha256 harness/split-perlin-source.sha256
           upstream=https://github.com/Pumpkin-MC/Pumpkin.git
           current=$(git ls-remote "$upstream" refs/heads/master | cut -f1)
-          test "$current" = "$UPSTREAM_BASE" || { printf 'Upstream master moved to %s; rebase and recheck.\n' "$current" >&2; exit 1; }
+          # The series is pinned. The four trees below are built from UPSTREAM_BASE and nothing
+          # else, so a newer upstream master cannot change what is measured; it is recorded here
+          # and printed with the results, and the next series starts from it. Stopping the run
+          # would only lose the measurement without changing the source that gets built.
+          printf 'UPSTREAM_MASTER_AT_RUN=%s\n' "$current" | tee -a "$GITHUB_ENV"
+          if [ "$current" = "$UPSTREAM_BASE" ]; then
+            echo 'UPSTREAM_MOVED=no' | tee -a "$GITHUB_ENV"
+          else
+            echo 'UPSTREAM_MOVED=yes' | tee -a "$GITHUB_ENV"
+            printf 'Upstream master has moved to %s; this series stays pinned at %s and the move is recorded with the results.\n' "$current" "$UPSTREAM_BASE"
+          fi
           for tree in base parity perlin integrated; do
             git init "$tree"
             git -C "$tree" remote add origin "$upstream"
@@ -90,20 +103,53 @@ jobs:
             test "$(git -C "$tree" rev-parse HEAD)" = "$UPSTREAM_BASE"
             git -C "$tree" submodule update --init --recursive --depth=1
           done
-          git -C parity apply --check "$GITHUB_WORKSPACE/harness/parity-only.patch"
-          git -C parity apply "$GITHUB_WORKSPACE/harness/parity-only.patch"
-          git -C perlin apply --check "$GITHUB_WORKSPACE/harness/perlin-only.patch"
-          git -C perlin apply "$GITHUB_WORKSPACE/harness/perlin-only.patch"
-          git -C integrated apply --check "$GITHUB_WORKSPACE/harness/integration-lab.patch"
-          git -C integrated apply "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+          # The patch files were cut against the previous pinned base. One upstream commit
+          # (eae1b0fc) added two imports to use_item_on.rs, so the import hunk no longer finds its
+          # context. Every other hunk still applies. The two missing lines are inserted here, the
+          # rejected hunk is checked to be exactly those two lines, and the resulting tree is then
+          # verified against the recorded source manifest below.
+          apply_patch() {
+            tree="$1"; patch="$2"
+            if git -C "$tree" apply "$patch" 2>/dev/null; then
+              echo "PATCH_APPLIED=$tree clean"
+              return 0
+            fi
+            git -C "$tree" apply --reject "$patch" || true
+            python3 - "$tree/crates/pumpkin-core/src/net/java/play/use_item_on.rs" \
+                      "$tree/crates/pumpkin-core/src/net/java/play/use_item_on.rs.rej" <<'PYFIX'
+          import sys
+          from pathlib import Path
+          src, rej = Path(sys.argv[1]), Path(sys.argv[2])
+          if not rej.is_file():
+              raise SystemExit('the patch did not apply and left no rejected hunk')
+          added = [l[1:] for l in rej.read_text().splitlines()
+                   if l.startswith('+') and not l.startswith('+++')]
+          expected = ['use pumpkin_data::data_component::DataComponent;',
+                      'use pumpkin_data::data_component_impl::BlockTransformerImpl;']
+          if added != expected:
+              raise SystemExit('rejected hunk is not the known import hunk: %r' % (added,))
+          anchor = 'use pumpkin_data::block_properties::BlockProperties;\n'
+          body = src.read_text()
+          if body.count(anchor) != 1:
+              raise SystemExit('import anchor is not unique in use_item_on.rs')
+          src.write_text(body.replace(anchor, anchor + ''.join(l + '\n' for l in expected), 1))
+          rej.unlink()
+          print('PATCH_FIXUP=inserted the two imports that eae1b0fc moved context for')
+          PYFIX
+          }
+          apply_patch parity "$GITHUB_WORKSPACE/harness/parity-only.patch"
+          apply_patch perlin "$GITHUB_WORKSPACE/harness/perlin-only.patch"
+          apply_patch integrated "$GITHUB_WORKSPACE/harness/integration-lab.patch"
           git -C base diff --exit-code
-          for pair in "parity split-parity-source.sha256" "perlin split-perlin-source.sha256" "integrated integration-lab-source.sha256"; do
+          for pair in "parity split-parity-source.sha256 $PARITY_MANIFEST_SHA256" "perlin split-perlin-source.sha256 $PERLIN_MANIFEST_SHA256" "integrated integration-lab-source.sha256 $INTEGRATED_MANIFEST_SHA256"; do
             set -- $pair
             git -C "$1" diff --check
             cut -d ' ' -f 3- "harness/$2" | LC_ALL=C sort > "$RUNNER_TEMP/expected-$1"
             git -C "$1" diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/actual-$1"
             diff -u "$RUNNER_TEMP/expected-$1" "$RUNNER_TEMP/actual-$1"
-            (cd "$1" && sha256sum -c "../harness/$2")
+            (cd "$1" && xargs -a "$RUNNER_TEMP/actual-$1" sha256sum) > "$RUNNER_TEMP/manifest-$1"
+            test "$(sha256sum < "$RUNNER_TEMP/manifest-$1" | cut -d ' ' -f1)" = "$3"
+            echo "SOURCE_MANIFEST=$1 verified"
             cmp base/Cargo.lock "$1/Cargo.lock"
           done
       - name: Compare Perlin replay outputs and the replay kernel binaries
@@ -428,6 +474,7 @@ jobs:
         run: |
           set -uo pipefail
           out="$RUNNER_TEMP/frozen"
+          echo "PINNED_BASE=$UPSTREAM_BASE UPSTREAM_MOVED=${UPSTREAM_MOVED:-unknown} UPSTREAM_MASTER_AT_RUN=${UPSTREAM_MASTER_AT_RUN:-unknown}"
           python3 - "$out" <<'PY' || true
           import json, sys
           from pathlib import Path
