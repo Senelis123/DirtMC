@@ -10,8 +10,8 @@ import tarfile
 import urllib.request
 
 PUMPKIN_RELEASE = '0.3.1+26.4.1-26.70'
-CALCITE_RELEASE = 'v1.0.0'
-CALCITE_COMMIT = 'fe8d57969dad0bd68dcc6a89cf9bc96610e98982'
+CALCITE_RELEASE = 'v1.0.1'
+CALCITE_COMMIT = 'beea99266bf6d8c7e7dd6f3eb1165949fd283ed4'
 CALX_RELEASE = 'v0.1.0-nightly.202612242309'
 CALX_COMMIT = '27bf8cf208d3cbde5924e018436e71bf3ec532ec'
 RELEASE = 'https://github.com/{repo}/releases/download/{tag}/{filename}'
@@ -19,7 +19,7 @@ INPUTS = [
     ('Pumpkin-MC/Pumpkin', '0.3.1%2B26.4.1-26.70', 'pumpkin-X64-v3-Linux',
      '82ae889b21aea9dbfb9f8ca64263b9cdaa5e923ecb7249c0855ae006bcdcfcb8'),
     ('ellipog/calcite', CALCITE_RELEASE, 'calcite-linux-x64-v2.tar.gz',
-     'b2ed82e1ffa2456aea46bfdf9f292657afe7aa18eed170d52061fa1a987908ff'),
+     'a7b8c0d7e1d86839de450d472ed633a1a2bec5fa65850a20e5244ed726967b80'),
     ('ellipog/calx', CALX_RELEASE, 'calx-0.1.0-nightly.202612242309-linux-x64.tar.gz',
      '4534e20ab79da31fbf2556f7efaaa74db71c4d6e6470fd26791c314e9b87b01c'),
     ('ellipog/calx', CALX_RELEASE, 'calx-toolchain-llvm-23.1.5-linux-x64.tar.xz',
