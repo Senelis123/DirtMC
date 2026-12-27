@@ -45,7 +45,8 @@ jobs:
         run: |
           set -euo pipefail
           file=source/crates/pumpkin-core/src/server/builtin_test_functions/block_placement_parity.rs
-          grep -Fq 'Require the column to be clear inside the wait' "$file"
+          grep -Fq 'The brushable block breaks when its falling block lands' "$file"
+          grep -Fq 'the one-shot step below' "$file"
           python3 - "$file" <<'PY'
           import sys
           text = open(sys.argv[1]).read()
