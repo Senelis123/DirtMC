@@ -67,3 +67,9 @@ jobs:
           set -euo pipefail
           cd src
           cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- command
+      - name: Run the projectile hit-test tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- pickable_projectile_tests
