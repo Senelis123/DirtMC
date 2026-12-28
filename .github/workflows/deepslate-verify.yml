@@ -1520,7 +1520,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       RUSTFLAGS: -C target-cpu=x86-64-v3
       PREGEN_CPUS: '1'
-      PREGEN_REPEAT: '3'
+      PREGEN_REPEAT: '4'
     steps:
       - name: Check out the harness from this branch
         shell: bash
@@ -1566,7 +1566,7 @@ jobs:
           out="$RUNNER_TEMP/frozen"
           mkdir -p "$out"
           python3 prepare_frozen_runtime.py "$out/assets"             --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity"             --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
-          python3 - "$out/assets" "$out/pregen-spec.json" "$RUNNER_TEMP/branch/pumpkin" <<'PY'
+          python3 - "$out/assets" "$out/pregen-spec.json" "$RUNNER_TEMP/branch/pumpkin" "$RUNNER_TEMP/branch-parent/pumpkin" <<'PY'
           import json, sys
           from pathlib import Path
           assets = Path(sys.argv[1])
@@ -1579,6 +1579,13 @@ jobs:
               'dirtmc': {
                   'engine': 'pumpkin',
                   'argv': [sys.argv[3]],
+                  'plugin': comparison['stock-pumpkin']['plugin'],
+              },
+              # The parent commit of this branch, built the same way, so a generation change is
+              # measured against the exact source it replaces inside this run, not across runs.
+              'dirtmc-parent': {
+                  'engine': 'pumpkin',
+                  'argv': [sys.argv[4]],
                   'plugin': comparison['stock-pumpkin']['plugin'],
               },
           }
@@ -1605,6 +1612,21 @@ jobs:
           cp target/release/pumpkin "$RUNNER_TEMP/branch/pumpkin"
           sha256sum "$RUNNER_TEMP/branch/pumpkin"
 
+      - name: Build this branch's parent commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/branch-parent"
+          git -C "$RUNNER_TEMP/branch-parent" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/branch-parent" fetch --depth=2 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/branch-parent" checkout --detach "$GITHUB_SHA^"
+          test "$(git -C "$RUNNER_TEMP/branch-parent" rev-parse HEAD)" = "$(git -C "$RUNNER_TEMP/branch-parent" rev-parse FETCH_HEAD^)"
+          cd "$RUNNER_TEMP/branch-parent"
+          cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
+          test -x target/release/pumpkin
+          cp target/release/pumpkin "$RUNNER_TEMP/branch-parent/pumpkin"
+          sha256sum "$RUNNER_TEMP/branch-parent/pumpkin"
+
       - name: Generate the same chunks on each build
         working-directory: harness
         shell: bash
@@ -1617,7 +1639,7 @@ jobs:
           python3 -c 'import lz4.block, nbtlib; print("PREGEN_DEPS_OK")'
           out="$RUNNER_TEMP/frozen"
           python3 benchmark_pregen_full.py "$out/pregen-spec.json" "$out/pregen" \
-            --repeat "$PREGEN_REPEAT" --cpus "$PREGEN_CPUS" --distinct-cores --discard-worlds
+            --repeat "$PREGEN_REPEAT" --cpus "$PREGEN_CPUS" --distinct-cores --discard-worlds --balanced
 
       - name: Summarise wall time, CPU and peak memory
         shell: bash
