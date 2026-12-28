@@ -1039,14 +1039,14 @@ jobs:
     timeout-minutes: 240
     env:
       RUST_VERSION: '1.101.0'
-      BEFORE_SHA: 3c2f0b0af1b47b7463640e76a59f73434ecf091a
-      AFTER_SHA: f68f090e70a475bbc4d2f9a8c35eb02eecc6b07f
+      BEFORE_SHA: 6e8506cd2f8517887ab354eba583d948e8e73fbe
+      AFTER_SHA: bc0ba5f4ee6a436e94709c6b97091caacca07f6c
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       RUSTFLAGS: -C target-cpu=x86-64-v3
-      LOAD: '60'
+      LOAD: '90'
     steps:
       - name: Check out the harness from this branch
         shell: bash
