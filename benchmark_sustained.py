@@ -45,6 +45,22 @@ def proc_sample(pid):
     return int(stat[11]) + int(stat[12]), int(stat[21]) * os.sysconf('SC_PAGE_SIZE') / 2**20
 
 
+def server_tids(pid):
+    return sorted(int(t) for t in os.listdir(f'/proc/{pid}/task'))
+
+
+def start_perf(path, server, seconds):
+    """Attach perf to every thread the server already has; new threads inherit the event."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tids = ','.join(str(t) for t in server_tids(server.proc.pid))
+    if not tids:
+        raise RuntimeError('the server has no threads to sample')
+    args = ['perf', 'record', '-F', '999', '-o', str(path), '-p', tids, '--', 'sleep', str(seconds)]
+    print('PERF_ATTACH=' + ' '.join(args), flush=True)
+    return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
 def window_metrics(samples, lo, hi, spacing):
     active = [s for s in samples if lo <= s['at_s'] <= hi]
     if len(active) < 3:
@@ -104,7 +120,7 @@ def client_telemetry(lines, bots, rate, lo, hi):
 
 
 def run(spec, directory, fixture, swarm, cpus, bots, rate, warm, steady, spacing,
-        allow_uninstrumented, recovery_seconds=(5,)):
+        allow_uninstrumented, recovery_seconds=(5,), perf_path=None):
     directory.mkdir()
     configure(directory, spec['engine'])
     copytree(fixture, directory / 'world', ignore=ignore_patterns('session.lock'))
@@ -113,6 +129,8 @@ def run(spec, directory, fixture, swarm, cpus, bots, rate, warm, steady, spacing
     args = ['taskset', '-c', str(cpus[1]), str(swarm), str(PORT), str(bots), str(rate),
             str(duration), '10', '--walk-at-once', '--roam=12', '--use-item']
     samples = []
+    perf = None
+    perf_note = None
     try:
         ready = server.ready()
         before = snapshot(server)
@@ -123,6 +141,8 @@ def run(spec, directory, fixture, swarm, cpus, bots, rate, warm, steady, spacing
                 try:
                     for point in range(warm, warm + steady + 1, spacing):
                         time.sleep(max(0, start + point - time.monotonic()))
+                        if perf_path is not None and perf is None:
+                            perf = start_perf(perf_path, server, steady)
                         if clients.poll() is not None:
                             break
                         state = snapshot(server)
@@ -137,10 +157,17 @@ def run(spec, directory, fixture, swarm, cpus, bots, rate, warm, steady, spacing
                             return dict(valid=False, reason=str(exc), samples=samples)
                         samples.append(dict(at_s=state['time_s'] - start, gt_at_s=gt_at, gt=gt,
                                             rolling_mspt=rolling, server=state, client_cpu_ticks=ct, client_rss_mib=cr))
+                    if perf is not None:
+                        output, _ = perf.communicate(timeout=max(30, steady))
+                        perf_note = dict(path=str(perf_path), returncode=perf.returncode, output=output[-2000:])
+                        print('PERF_RECORD=' + json.dumps(perf_note), flush=True)
                     exit_code = clients.wait(timeout=max(12, start + duration + 12 - time.monotonic()))
                 finally:
                     if clients.poll() is None:
                         clients.kill()
+                    if perf is not None and perf.poll() is None:
+                        perf.kill()
+                        perf.communicate()
         # Exclude network teardown from steady-state results; sample idle return at fixed offsets.
         after = []
         disconnected = time.monotonic()
@@ -168,7 +195,7 @@ def run(spec, directory, fixture, swarm, cpus, bots, rate, warm, steady, spacing
                 fixed_window=timing if valid else None,
                 before_load_pss_mib=before['pss_kib'] / 1024,
                 recovery_5s_pss_mib=next((p['pss_mib'] for p in after if p['target_seconds'] == 5), None),
-                recovery_samples=after, samples=samples)
+                recovery_samples=after, samples=samples, perf=perf_note)
 
 
 def main():
@@ -190,6 +217,8 @@ def main():
     p.add_argument('--recovery-seconds', type=int, nargs='+', default=[5],
                    help='strictly increasing offsets after client disconnect (e.g. 5 15 30 60)')
     p.add_argument('--allow-uninstrumented', action='store_true', help='Smoke only; allows missing client-side measurements')
+    p.add_argument('--perf-record', type=Path,
+                   help='Sample the server process with perf across the whole steady window; needs one build, one client count and one repeat')
     a = p.parse_args()
     allowed = os.sched_getaffinity(0)
     if (len(allowed) < 2 or not a.bots or len(set(a.bots)) != len(a.bots) or any(not 1 <= n <= 150 for n in a.bots)
@@ -204,6 +233,8 @@ def main():
     specs = json.loads(a.config.read_text())
     if a.balanced and (len(specs) != 4 or a.repeat != 4):
         p.error('balanced order requires four builds and four repeats')
+    if a.perf_record and (a.repeat != 1 or len(specs) != 1 or len(a.bots) != 1 or a.balanced):
+        p.error('--perf-record needs exactly one build, one client count and one repeat')
     a.output.mkdir(parents=True)
     fixture = a.fixture or make_fixture(specs['calcite'], a.output / 'make-fixture', a.output / 'world-fixture', cpus[:2])
     fingerprint = sha256()
@@ -224,7 +255,7 @@ def main():
                 directory = a.output / f'{trial}-{count}-{label}'
                 row = run(specs[label], directory, fixture,
                           a.swarm.resolve(), cpus[:2], count, a.rate, a.warm, a.steady, a.spacing,
-                          a.allow_uninstrumented, tuple(a.recovery_seconds))
+                          a.allow_uninstrumented, tuple(a.recovery_seconds), a.perf_record)
                 rows.append(dict(label=label, bots=count, trial=trial, server_cpu=cpus[0],
                                  client_cpu=cpus[1], distinct_physical_cores=cpus[2], **row))
                 (a.output / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
