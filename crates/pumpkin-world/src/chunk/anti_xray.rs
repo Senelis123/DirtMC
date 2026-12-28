@@ -159,6 +159,51 @@ impl ChunkStates {
     }
 }
 
+/// Reads block states by absolute world position, across chunk borders.
+///
+/// The obfuscator must not guess what lies in the next chunk: the outer ring of a chunk is 60 of
+/// its 256 columns, so treating the outside as open would leave about a quarter of the ores
+/// visible. The caller supplies this reader from the loaded chunk map.
+pub trait NeighbourBlocks {
+    /// The state at an absolute block position, or `None` when that chunk is not loaded.
+    fn state_at(&self, block_x: i32, block_y: i32, block_z: i32) -> Option<BlockStateId>;
+}
+
+/// Whether a block can be reached from air within `radius`, reading the neighbouring chunks.
+///
+/// A position in an unloaded chunk counts as exposed, because hiding a block we cannot verify
+/// would be a guess in the dangerous direction.
+#[must_use]
+pub fn exposed_in_world(
+    blocks: &dyn NeighbourBlocks,
+    chunk_x: i32,
+    chunk_z: i32,
+    local_x: usize,
+    block_y: i32,
+    local_z: usize,
+    radius: u8,
+    opaque: impl Fn(BlockStateId) -> bool,
+) -> bool {
+    let base_x = chunk_x * 16 + local_x as i32;
+    let base_z = chunk_z * 16 + local_z as i32;
+    let reach = i32::from(radius);
+    for dy in -reach..=reach {
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                match blocks.state_at(base_x + dx, block_y + dy, base_z + dz) {
+                    Some(state) if opaque(state) => {}
+                    Some(_) => return true,
+                    None => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +298,53 @@ mod tests {
         // y = 15 in section 0 sees the y = 0 block of section 1, which is air at index 5.
         let index = 15 << 8 | 5;
         assert!(chunk.exposed(0, index, 1, solid));
+    }
+
+    use std::collections::HashMap;
+
+    struct FakeWorld(HashMap<(i32, i32, i32), BlockStateId>);
+
+    impl NeighbourBlocks for FakeWorld {
+        fn state_at(&self, block_x: i32, block_y: i32, block_z: i32) -> Option<BlockStateId> {
+            self.0.get(&(block_x, block_y, block_z)).copied()
+        }
+    }
+
+    fn stone_world() -> FakeWorld {
+        let mut blocks = HashMap::new();
+        for x in -40..40 {
+            for z in -40..40 {
+                for y in 60..70 {
+                    blocks.insert((x, y, z), STONE);
+                }
+            }
+        }
+        FakeWorld(blocks)
+    }
+
+    #[test]
+    fn a_sealed_border_ore_is_hidden_when_the_neighbour_chunk_is_read() {
+        // Ore at the very edge of chunk 0,0; the only opening is in chunk -1,0.
+        let mut world = stone_world();
+        world.0.insert((0, 64, 0), DIAMOND);
+        world.0.insert((-1, 64, 0), BlockStateId(0));
+        assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
+    }
+
+    #[test]
+    fn a_border_ore_with_no_opening_anywhere_is_not_exposed() {
+        let mut world = stone_world();
+        world.0.insert((0, 64, 0), DIAMOND);
+        assert!(!exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
+    }
+
+    #[test]
+    fn an_unloaded_neighbour_counts_as_exposed() {
+        let mut blocks = HashMap::new();
+        blocks.insert((0, 64, 0), DIAMOND);
+        // Nothing around it is known, so the reader reports every neighbour as unloaded.
+        let world = FakeWorld(blocks);
+        assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
     }
 
     #[test]
