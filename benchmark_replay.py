@@ -119,7 +119,7 @@ class Server:
         self.proc.stdout.close()
 
 
-def configure(directory, engine):
+def configure(directory, engine, extra_toml=None):
     if engine == CALCITE:
         (directory / 'eula.txt').write_text('eula=true\n')
         (directory / 'server.properties').write_text(
@@ -133,7 +133,7 @@ def configure(directory, engine):
             '[networking.java]\naddress="127.0.0.1:25643"\nonline_mode=false\nencryption=false\n'
             'view_distance=10\nsimulation_distance=10\nmax_players=150\n'
             '[networking.bedrock]\nenabled=false\n'
-            '[world.chunk]\ntype="anvil"\n')
+            '[world.chunk]\ntype="anvil"\n' + (extra_toml or ''))
 
 
 def positions(block, radius):
