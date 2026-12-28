@@ -1460,6 +1460,10 @@ jobs:
           echo "PERF_BINARY=$candidate" >> "$GITHUB_ENV"
           sudo sysctl -w kernel.perf_event_paranoid=-1
           sudo sysctl -w kernel.kptr_restrict=0
+          # Sampling was throttled to roughly 13 Hz on the first generation run, which left a few
+          # dozen samples per stage; print the limits so the next run explains itself.
+          sudo sysctl -w kernel.perf_event_max_sample_rate=100000 || true
+          echo "PERF_LIMITS paranoid=$(cat /proc/sys/kernel/perf_event_paranoid) max_sample_rate=$(cat /proc/sys/kernel/perf_event_max_sample_rate)"
 
       - name: Build the generation benchmarks
         shell: bash
@@ -1489,9 +1493,11 @@ jobs:
                        carvers_generation features_generation structure_starts_generation \
                        structure_references_generation lighting_generation level_chunk_conversion; do
             "$PERF_BINARY" record -F 999 -o "gen-$stage.data" -- \
-              "$GEN_BENCH_BIN_chunk_gen" "$stage" --sample-size 10 --measurement-time 8 --warm-up-time 2 \
+              "$GEN_BENCH_BIN_chunk_gen" "$stage" --sample-size 10 --measurement-time 25 --warm-up-time 3 \
               > "gen-$stage.out" 2>&1 || true
+            grep -E 'Captured and wrote' "gen-$stage.out" | sed "s/^/GEN_RECORD $stage /" || true
             grep -E 'time:' "gen-$stage.out" | sed "s/^/GEN_TIME $stage /" || true
+            grep -E 'Warning|Unable to complete' "gen-$stage.out" | head -2 | sed "s/^/GEN_WARN $stage /" || true
             "$PERF_BINARY" report --stdio -i "gen-$stage.data" --sort dso,symbol --percent-limit 1.0 > "gen-$stage.txt"
             awk -v stage="$stage" 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 12) { print "GEN_TOP " stage " " $0; shown++ } }' "gen-$stage.txt"
             echo "GEN_SAMPLES $stage $(grep -c '%' "gen-$stage.txt")"
