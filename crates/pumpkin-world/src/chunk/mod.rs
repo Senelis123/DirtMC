@@ -229,12 +229,6 @@ pub struct ChunkSections {
     pub randomly_ticking_mask: RandomTickMask,
     pub biome_sections: RwLock<Box<[BiomePalette]>>,
     pub min_y: i32,
-    /// Bumped whenever a block or biome section changes. The network payload of a chunk is
-    /// derived from these sections, and it is built once per revision instead of once per
-    /// player that receives the chunk.
-    pub revision: std::sync::atomic::AtomicU64,
-    /// The encoded block and biome section payload, kept while `revision` still matches.
-    pub encoded_sections: RwLock<Option<(u64, std::sync::Arc<[u8]>)>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -582,8 +576,6 @@ impl ChunkSections {
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
             min_y,
-            revision: std::sync::atomic::AtomicU64::new(0),
-            encoded_sections: RwLock::new(None),
         }
     }
 
@@ -609,46 +601,7 @@ impl ChunkSections {
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
             min_y,
-            revision: std::sync::atomic::AtomicU64::new(0),
-            encoded_sections: RwLock::new(None),
         }
-    }
-
-    /// The current section revision. Any block or biome write bumps it.
-    #[must_use]
-    pub fn revision(&self) -> u64 {
-        self.revision.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// The encoded section payload, when it was built for this exact revision.
-    #[must_use]
-    pub fn cached_encoded_sections(&self, revision: u64) -> Option<std::sync::Arc<[u8]>> {
-        let guard = self.encoded_sections.read().ok()?;
-        match guard.as_ref() {
-            Some((stamp, bytes)) if *stamp == revision => Some(std::sync::Arc::clone(bytes)),
-            _ => None,
-        }
-    }
-
-    /// Keeps the payload only if nothing changed while it was being encoded, and always
-    /// returns the bytes to send, so a concurrent write costs a cache miss, never stale data.
-    pub fn store_encoded_sections(
-        &self,
-        revision: u64,
-        bytes: std::sync::Arc<[u8]>,
-    ) -> std::sync::Arc<[u8]> {
-        if self.revision.load(std::sync::atomic::Ordering::Acquire) == revision {
-            if let Ok(mut guard) = self.encoded_sections.write() {
-                *guard = Some((revision, std::sync::Arc::clone(&bytes)));
-            }
-        }
-        bytes
-    }
-
-    /// Marks the sections as changed. Every block and biome write must call this.
-    pub fn bump_revision(&self) {
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     #[must_use]
@@ -822,7 +775,6 @@ impl ChunkSections {
             }
             let replaced_block_state_id =
                 section.set(relative_x, relative_y, relative_z, block_state_id);
-            self.bump_revision();
             if replaced_block_state_id == block_state_id {
                 return Some(replaced_block_state_id);
             }
@@ -888,7 +840,6 @@ impl ChunkSections {
             .get_mut(section_index)
         {
             section.set(relative_x, relative_y, relative_z, biome_id);
-            self.bump_revision();
         }
     }
 
@@ -1038,7 +989,6 @@ impl ChunkData {
 
             if let Some(section) = sections.get_mut(section_index) {
                 let replaced_id = section.set(rel_x, sub_y, rel_z, new_state_id);
-                self.section.bump_revision();
                 if replaced_id != new_state_id {
                     modified = true;
                     changed_columns.insert((rel_x, rel_z));
