@@ -1417,3 +1417,75 @@ jobs:
                   print(f'LVL_DELTA {label}: mspt {delta*100:+.1f}% wire {wire_delta*100:+.1f}% against level-default')
           print('LVL_SUMMARY=negative mspt delta is faster; the wire delta is the bandwidth price; one binary, one load, one runner')
           PY
+
+  gen-profile:
+    # Started by a commit message containing [gen]. It profiles the world generator in process,
+    # through the criterion benchmarks that already ship in pumpkin-world: no server, no clients, no
+    # fixture. It measures where generation time goes and claims no speedup.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[gen]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - name: Check out the exact commit under test
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init src
+          git -C src remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C src fetch --depth=1 origin "$GITHUB_SHA"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Install the toolchain and perf
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" || true
+          candidate=$(command -v perf || true)
+          if test -z "$candidate" || ! "$candidate" --version >/dev/null 2>&1; then
+            candidate=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          fi
+          test -n "$candidate"
+          "$candidate" --version
+          echo "PERF_BINARY=$candidate" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+
+      - name: Build the generation benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src
+          cargo +"$RUST_VERSION" bench --locked -p pumpkin-world --bench chunk_gen --bench chunk --no-run
+          for name in chunk_gen chunk; do
+            bin=$(ls -t target/release/deps/${name}-* | grep -v '\.d$' | head -1)
+            test -x "$bin"
+            echo "GEN_BENCH_BIN_${name}=$bin" >> "$GITHUB_ENV"
+          done
+          ls -la target/release/deps/ | grep -E 'chunk_gen|chunk-' | head
+
+      - name: Time the generation stages
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$GEN_BENCH_BIN_chunk" --sample-size 10 --measurement-time 5 --warm-up-time 2 2>&1 \
+            | grep -E 'time:|^overworld' | sed 's/^/GEN_STAGE /' || true
+
+      - name: Profile full chunk generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PERF_BINARY" record -F 999 -o gen.data -- "$GEN_BENCH_BIN_chunk_gen" --profile-time 20
+          "$PERF_BINARY" report --stdio -i gen.data --sort dso,symbol --percent-limit 0.3 > gen-report.txt
+          awk 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 40) { print "GEN_TOP " $0; shown++ } }' gen-report.txt
+          echo "GEN_ROWS=$(grep -c '%' gen-report.txt)"
