@@ -988,6 +988,18 @@ jobs:
               # whether it is waiting while other threads burn the same core.
               by_comm = subprocess.run([perf, 'report', '--stdio', '-i', path, '--sort', 'comm',
                                         '--percent-limit', '0.2'], capture_output=True, text=True)
+              # The tick thread is the one that decides MSPT; list its own hot symbols, not the process-wide mix.
+              tick = subprocess.run([perf, 'report', '--stdio', '-i', path, '--comm', 'Simulation-0',
+                                     '--percent-limit', '0.2'], capture_output=True, text=True)
+              if tick.returncode == 0:
+                  print(f'PROFILE_TICK load={load}')
+                  tick_row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+\S+\s+(\S+)\s+\[[a-zA-Z.]+\]\s+(.*)$')
+                  shown = 0
+                  for line in tick.stdout.splitlines():
+                      match = tick_row.match(line)
+                      if match and shown < 25:
+                          print(f'  {float(match.group(1)):6.2f}%  {match.group(3).strip()[:110]}')
+                          shown += 1
               if by_comm.returncode == 0:
                   print(f'PROFILE_THREADS load={load}')
                   comm_row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+(\S.*?)\s*$')
