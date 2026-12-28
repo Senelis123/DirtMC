@@ -228,6 +228,13 @@ pub struct ChunkSections {
     pub random_tick_sections: RwLock<Option<Box<[RandomTickSectionCache]>>>,
     pub randomly_ticking_mask: RandomTickMask,
     pub biome_sections: RwLock<Box<[BiomePalette]>>,
+    /// Bumped on every biome write. The network biome layout is derived from this chunk and from
+    /// whichever neighbours happen to be loaded, so it is cached with that neighbour mask and this
+    /// revision rather than trusted on its own.
+    pub biome_revision: std::sync::atomic::AtomicU64,
+    /// Cached network biome palettes: (loaded-neighbour mask, biome revision, palettes).
+    pub network_biomes:
+        RwLock<Option<(u8, u64, std::sync::Arc<[crate::chunk::palette::SectionBiomePalette]>)>>,
     pub min_y: i32,
 }
 
@@ -575,6 +582,8 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            biome_revision: std::sync::atomic::AtomicU64::new(0),
+            network_biomes: RwLock::new(None),
             min_y,
         }
     }
@@ -600,6 +609,8 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            biome_revision: std::sync::atomic::AtomicU64::new(0),
+            network_biomes: RwLock::new(None),
             min_y,
         }
     }
@@ -841,6 +852,8 @@ impl ChunkSections {
         {
             section.set(relative_x, relative_y, relative_z, biome_id);
         }
+        self.biome_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[must_use]
