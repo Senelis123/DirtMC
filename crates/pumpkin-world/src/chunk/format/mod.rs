@@ -816,6 +816,8 @@ impl ChunkData {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: crate::chunk::RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
+            biome_revision: std::sync::atomic::AtomicU64::new(0),
+            network_biomes: RwLock::new(None),
             min_y,
         };
 
@@ -1666,6 +1668,8 @@ impl ChunkData {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: crate::chunk::RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
+            biome_revision: std::sync::atomic::AtomicU64::new(0),
+            network_biomes: RwLock::new(None),
             min_y,
         };
         let light_engine = ChunkLight {
