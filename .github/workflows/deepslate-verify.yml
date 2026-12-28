@@ -1130,8 +1130,11 @@ jobs:
               print(f'R7AB_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% tps={tps:.3f} cpu={cpu:.2f}% runs={n}')
           if len(table) != 2:
               raise SystemExit('expected exactly two builds in the A/B')
-          (before_med, before_label, *_ ), (after_med, after_label, *_ ) = table
-          before = groups[before_label]; after = groups[after_label]
+          # Label the rows by name: the table is sorted by MSPT, so position says nothing about which
+          # variant it is, and reading it positionally reversed the labels on the first run.
+          by_label = {label: med for med, label, *_ in table}
+          before_med, after_med = by_label['before-cache'], by_label['after-cache']
+          before, after = groups['before-cache'], groups['after-cache']
           spread = max((max(r['fixed_window']['rolling_mspt_median'] for r in g)
                         - min(r['fixed_window']['rolling_mspt_median'] for r in g))
                        / median(r['fixed_window']['rolling_mspt_median'] for r in g)
