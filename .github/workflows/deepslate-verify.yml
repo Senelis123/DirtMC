@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   frozen-comparison:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]')
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -1007,4 +1007,139 @@ jobs:
                   print(f'  {name:34s}  {values}')
           print('PROFILE_NOTE=flat symbols at 999 Hz over the steady window of one integrated-build run per load; '
                 'perf itself costs CPU, so the load column is the load offered, not the load achieved')
+          PY
+
+  r7-ab:
+    # Started by a commit message containing [r7ab]. Two commits of this fork that differ only by the
+    # biome-layout cache, built and measured back to back at a fixed load, so the cache is a measured
+    # delta and not a profile share. This workflow file is the only one the repository lets run on push.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[r7ab]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      BEFORE_SHA: 3c2f0b0af1b47b7463640e76a59f73434ecf091a
+      AFTER_SHA: f68f090e70a475bbc4d2f9a8c35eb02eecc6b07f
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '60'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach FETCH_HEAD
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Build the two fork commits with identical options
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          for pair in "before $BEFORE_SHA" "after $AFTER_SHA"; do
+            set -- $pair
+            name=$1; sha=$2
+            git init "$name"
+            git -C "$name" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+            git -C "$name" fetch --depth=1 origin "$sha"
+            git -C "$name" checkout --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$sha"
+            git -C "$name" submodule update --init --recursive --depth=1
+            (cd "$name" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin)
+            install -m 0755 "$name/target/release/pumpkin" "$RUNNER_TEMP/pumpkin-$name"
+          done
+          sha256sum "$RUNNER_TEMP/pumpkin-before" "$RUNNER_TEMP/pumpkin-after"
+          if cmp -s "$RUNNER_TEMP/pumpkin-before" "$RUNNER_TEMP/pumpkin-after"; then
+            echo 'the two commits produced identical binaries; nothing to compare' >&2
+            exit 1
+          fi
+
+      - name: Prepare the pinned clients, Calcite and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r7ab"
+          mkdir "$out"
+          # prepare_frozen_runtime.py insists on four distinct variant binaries; the two extra paths are
+          # copies used only to satisfy that, and the A/B below measures before-cache and after-cache alone.
+          cp "$RUNNER_TEMP/pumpkin-before" "$RUNNER_TEMP/pumpkin-before-copy"
+          cp "$RUNNER_TEMP/pumpkin-after" "$RUNNER_TEMP/pumpkin-after-copy"
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-before" --parity "$RUNNER_TEMP/pumpkin-after" \
+            --perlin "$RUNNER_TEMP/pumpkin-before-copy" --integrated "$RUNNER_TEMP/pumpkin-after-copy"
+          rm -- "$RUNNER_TEMP/pumpkin-before-copy" "$RUNNER_TEMP/pumpkin-after-copy"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          split = json.loads((root / 'split-builds.json').read_text())
+          ab = {'before-cache': split['upstream-base'], 'after-cache': split['parity-only']}
+          (root / 'r7ab-builds.json').write_text(json.dumps(ab, indent=2) + '\n')
+          print('R7AB_BUILDS=' + ','.join(ab))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} regions, {entries} chunk entries')
+          print(f'R7AB_FIXTURE_REGIONS={len(overworld)} R7AB_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Measure the two commits back to back at the fixed load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r7ab"
+          python3 benchmark_sustained.py "$out/assets/r7ab-builds.json" "$out/assets/swarm" "$out/ab" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 6 \
+            --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/ab/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = [r for r in json.loads(Path(sys.argv[1]).read_text()) if r.get('valid')]
+          groups = {}
+          for row in rows:
+              groups.setdefault(row['label'], []).append(row)
+          table = []
+          for label, rs in groups.items():
+              mspt = [r['fixed_window']['rolling_mspt_median'] for r in rs]
+              cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in rs]
+              tps = [r['fixed_window']['game_tps'] for r in rs]
+              med = median(mspt)
+              table.append((med, label, median(tps), median(cpu), (max(mspt) - min(mspt)) / med, len(rs)))
+          table.sort()
+          print(f'R7AB_LOAD={rows[0]["bots"]} repeats={len(rows)//max(1, len(groups))}')
+          for med, label, tps, cpu, spread, n in table:
+              print(f'R7AB_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% tps={tps:.3f} cpu={cpu:.2f}% runs={n}')
+          if len(table) != 2:
+              raise SystemExit('expected exactly two builds in the A/B')
+          (before_med, before_label, *_ ), (after_med, after_label, *_ ) = table
+          before = groups[before_label]; after = groups[after_label]
+          spread = max((max(r['fixed_window']['rolling_mspt_median'] for r in g)
+                        - min(r['fixed_window']['rolling_mspt_median'] for r in g))
+                       / median(r['fixed_window']['rolling_mspt_median'] for r in g)
+                       for g in (before, after))
+          band = max(2 * spread, 0.02)
+          delta = (after_med - before_med) / before_med
+          verdict = 'tie' if abs(delta) <= band else ('cache is slower' if delta > 0 else 'cache is faster')
+          print(f'R7AB_RESULT before={before_med:.2f}ms after={after_med:.2f}ms delta={delta*100:+.1f}% '
+                f'tie_band={band*100:.1f}% verdict={verdict}')
+          print('R7AB_NOTE=negative delta means the biome-layout cache is faster; inside the band it is not a measured difference')
           PY
