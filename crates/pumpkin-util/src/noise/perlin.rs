@@ -307,19 +307,27 @@ impl Noise for PerlinNoise {
             let floor_y = floor_to_i32(y);
             let relative_y = (y - f64::from(floor_y)) as f32;
             let alpha_y = smoothstep(relative_y);
+            // The x terms depend only on the column, so compute them once rather than once per
+            // row: the same wrap, floor and permutation were being redone size_z times each.
+            let mut columns = Vec::with_capacity(volume.size_x);
+            for index_x in 0..volume.size_x {
+                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
+                let floor_x = floor_to_i32(x);
+                let relative_x = (x - f64::from(floor_x)) as f32;
+                columns.push((
+                    self.permute(floor_x),
+                    self.permute(floor_x + 1),
+                    relative_x,
+                    smoothstep(relative_x),
+                ));
+            }
             let mut index = 0;
             for index_z in 0..volume.size_z {
                 let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + self.offset_z;
                 let floor_z = floor_to_i32(z);
                 let relative_z = (z - f64::from(floor_z)) as f32;
                 let alpha_z = smoothstep(relative_z);
-                for index_x in 0..volume.size_x {
-                    let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
-                    let floor_x = floor_to_i32(x);
-                    let relative_x = (x - f64::from(floor_x)) as f32;
-                    let x0 = self.permute(floor_x);
-                    let x1 = self.permute(floor_x + 1);
-                    let alpha_x = smoothstep(relative_x);
+                for &(x0, x1, relative_x, alpha_x) in &columns {
                     self.corners(
                         x0,
                         x1,
@@ -338,19 +346,26 @@ impl Noise for PerlinNoise {
             }
             return;
         }
+        // Same hoist as above: the column terms do not change with z.
+        let mut columns = Vec::with_capacity(volume.size_x);
+        for index_x in 0..volume.size_x {
+            let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
+            let floor_x = floor_to_i32(x);
+            let relative_x = (x - f64::from(floor_x)) as f32;
+            columns.push((
+                self.permute(floor_x),
+                self.permute(floor_x + 1),
+                relative_x,
+                smoothstep(relative_x),
+            ));
+        }
         let mut index = 0;
         for index_z in 0..volume.size_z {
             let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + self.offset_z;
             let floor_z = floor_to_i32(z);
             let relative_z = (z - f64::from(floor_z)) as f32;
             let alpha_z = smoothstep(relative_z);
-            for index_x in 0..volume.size_x {
-                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.offset_x;
-                let floor_x = floor_to_i32(x);
-                let relative_x = (x - f64::from(floor_x)) as f32;
-                let x0 = self.permute(floor_x);
-                let x1 = self.permute(floor_x + 1);
-                let alpha_x = smoothstep(relative_x);
+            for &(x0, x1, relative_x, alpha_x) in &columns {
                 let mut last_floor_y = i32::MIN;
                 for index_y in 0..volume.size_y {
                     let y = wrap(f64::from(volume.block_y(index_y)) * y_scale) + self.offset_y;
