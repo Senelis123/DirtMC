@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   frozen-comparison:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]')
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -1145,4 +1145,116 @@ jobs:
           print(f'R7AB_RESULT before={before_med:.2f}ms after={after_med:.2f}ms delta={delta*100:+.1f}% '
                 f'tie_band={band*100:.1f}% verdict={verdict}')
           print('R7AB_NOTE=negative delta means the biome-layout cache is faster; inside the band it is not a measured difference')
+          PY
+
+  calcite-check:
+    # Started by a commit message containing [ccal]. Re-measures Calcite alone at the comparison load
+    # with more repeats than the grid used, because the grid's Calcite row carried a 16.1% spread while
+    # every Pumpkin row sat at 2-4%. A headline built on the noisiest row in the table is not evidence.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[ccal]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '90'
+      REPEAT: '8'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach FETCH_HEAD
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Prepare the pinned clients and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ccal"
+          mkdir "$out"
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "CCAL_NO_CACHE=1 pumpkin-$tree is missing; run the frozen comparison first" >&2
+              exit 1
+            fi
+          done
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          comparison = json.loads((root / 'comparison-builds.json').read_text())
+          only = {'calcite': comparison['calcite']}
+          (root / 'calcite-only.json').write_text(json.dumps(only, indent=2) + '\n')
+          print('CCAL_BUILD=' + json.dumps(only))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} regions, {entries} entries')
+          print(f'CCAL_FIXTURE_REGIONS={len(overworld)} CCAL_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Measure Calcite alone with more repeats
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ccal"
+          python3 benchmark_sustained.py "$out/assets/calcite-only.json" "$out/assets/swarm" "$out/calcite" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat "$REPEAT" \
+            --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/calcite/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = json.loads(Path(sys.argv[1]).read_text())
+          valid = [r for r in rows if r.get('valid')]
+          print(f'CCAL_TRIALS={len(rows)} valid={len(valid)}')
+          if len(valid) != len(rows):
+              print('CCAL_INVALID=' + json.dumps([{k: r.get(k) for k in ('trial', 'valid', 'reason')} for r in rows if not r.get('valid')]))
+          if not valid:
+              raise SystemExit('CCAL_FAILED=no valid Calcite trial')
+          mspt = sorted(r['fixed_window']['rolling_mspt_median'] for r in valid)
+          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in valid]
+          tps = [r['fixed_window']['game_tps'] for r in valid]
+          med = median(mspt)
+          spread = (mspt[-1] - mspt[0]) / med
+          print('CCAL_RUNS=' + json.dumps([round(v, 2) for v in mspt]))
+          print(f'CCAL_BUILD=calcite mspt_median={med:.2f} min={mspt[0]:.2f} max={mspt[-1]:.2f} '
+                f'spread={spread*100:.1f}% tps={median(tps):.3f} cpu={median(cpu):.2f}% runs={len(valid)}')
+          print(f'CCAL_CI95=about +/-{(1.96 * (spread / 2) / (len(valid) ** 0.5)) * 100:.1f}% of the median from this spread alone')
+          print('CCAL_NOTE=one build, one load, one runner; this tightens the Calcite row of the comparison grid and is not a new comparison')
           PY
