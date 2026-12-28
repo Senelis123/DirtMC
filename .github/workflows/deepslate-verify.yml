@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   frozen-comparison:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]') && !contains(github.event.head_commit.message, '[lvl]') && !contains(github.event.head_commit.message, '[gen]')
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]') && !contains(github.event.head_commit.message, '[lvl]') && !contains(github.event.head_commit.message, '[gen]') && !contains(github.event.head_commit.message, '[pregen]')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -1502,3 +1502,112 @@ jobs:
             awk -v stage="$stage" 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 12) { print "GEN_TOP " stage " " $0; shown++ } }' "gen-$stage.txt"
             echo "GEN_SAMPLES $stage $(grep -c '%' "gen-$stage.txt")"
           done
+
+  pregen:
+    # Started by a commit message containing [pregen]. It generates the same 1024 chunks on Calcite,
+    # stock Pumpkin and the integrated build on one pinned core, and records wall time, process CPU
+    # seconds, peak RSS and whether every saved chunk came out full. It measures; it claims no speedup.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[pregen]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      PREGEN_CPUS: '1'
+      PREGEN_REPEAT: '3'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_pregen_full.py harness/compare_pregen_terrain.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Require the cached binaries instead of rebuilding them here
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "PREGEN_NO_CACHE=1 pumpkin-$tree is missing, so the cache for this exact source has expired" >&2
+              echo 'Run the frozen comparison again to rebuild the four executables, then re-run this job.' >&2
+              exit 1
+            fi
+          done
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-integrated
+
+      - name: Prepare the pinned builds and the chunk loader
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          mkdir -p "$out"
+          python3 prepare_frozen_runtime.py "$out/assets"             --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity"             --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" "$out/pregen-spec.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          assets = Path(sys.argv[1])
+          comparison = json.loads((assets / 'comparison-builds.json').read_text())
+          spec = {
+              'calcite': json.loads((assets / 'calcite.json').read_text()),
+              'stock-pumpkin': comparison['base'],
+              'dirtmc': comparison['integrated'],
+          }
+          for label, build in spec.items():
+              if build.get('engine') == 'pumpkin' and not build.get('plugin'):
+                  raise SystemExit(f'{label} has no chunk loader plugin')
+          Path(sys.argv[2]).write_text(json.dumps(spec, indent=2) + '\n')
+          print('PREGEN_BUILDS=' + ','.join(spec))
+          PY
+
+      - name: Generate the same chunks on each build
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          python3 benchmark_pregen_full.py "$out/pregen-spec.json" "$out/pregen" \
+            --repeat "$PREGEN_REPEAT" --cpus "$PREGEN_CPUS" --distinct-cores --discard-worlds
+
+      - name: Summarise wall time, CPU and peak memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          python3 - "$out/pregen/results.json" <<'PY'
+          import json, statistics, sys
+          rows = json.loads(open(sys.argv[1]).read())
+          by = {}
+          for row in rows:
+              by.setdefault(row['label'], []).append(row)
+          for label, items in by.items():
+              wall = statistics.median(i['pregen_save_s'] for i in items)
+              cpu = statistics.median(i['process_tree_cpu_s'] for i in items)
+              rss = statistics.median(i['sampled_peak_rss_mib'] for i in items)
+              states = items[0]['states']
+              print(f'PREGEN {label} trials={len(items)} wall_median_s={wall:.3f} '
+                    f'cpu_median_s={cpu:.3f} peak_rss_median_mib={rss:.1f} states={states}')
+          PY
