@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
 use tracing::{debug, warn};
 
+/// Anti-x-ray obfuscation configuration options.
+pub mod anti_xray;
+
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.
@@ -30,6 +33,7 @@ pub mod recipe;
 /// Resource pack configuration options.
 pub mod resource_pack;
 
+pub use anti_xray::AntiXrayConfig;
 pub use chat::{AntiSpamConfig, ChatConfig};
 pub use commands::{CommandOverride, CommandsConfig};
 pub use networking::auth::AuthenticationConfig;
@@ -77,14 +81,8 @@ use player_data::PlayerDataConfig;
 use resource_pack::ResourcePackConfig;
 use world::LevelConfig;
 
-/// Current format version of `pumpkin.toml`.
-///
-/// Bump it when a released change needs to rewrite settings in files that already exist, and add
-/// the matching step to [`PumpkinConfig::apply_migrations`].
-pub const CONFIG_VERSION: u32 = 1;
-
 /// Root configuration container for Pumpkin server settings.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct PumpkinConfig {
     /// Core basic configuration settings.
@@ -96,61 +94,9 @@ pub struct PumpkinConfig {
     /// Anonymous telemetry configuration settings.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    /// Format version of this file, used to run one-time migrations when it is loaded.
-    ///
-    /// Files written before versioning existed have no such key and read as `0`, which is what
-    /// makes them eligible for migration. A file already at [`CONFIG_VERSION`] is never rewritten.
+    /// Anti-x-ray obfuscation of hidden blocks in chunk packets.
     #[serde(default)]
-    pub config_version: u32,
-}
-
-impl Default for PumpkinConfig {
-    fn default() -> Self {
-        Self {
-            basic: BasicConfiguration::default(),
-            advanced: AdvancedConfiguration::default(),
-            telemetry: TelemetryConfig::default(),
-            config_version: CONFIG_VERSION,
-        }
-    }
-}
-
-impl PumpkinConfig {
-    /// Runs the one-time migrations that bring an older `pumpkin.toml` up to [`CONFIG_VERSION`].
-    ///
-    /// Returns the message to print when the file changed, so a settings change the player did not
-    /// make is explained in the console instead of appearing as a silent edit.
-    fn apply_migrations(&mut self) -> Option<String> {
-        if self.config_version >= CONFIG_VERSION {
-            return None;
-        }
-        let mut changes: Vec<String> = Vec::new();
-        if self.config_version < 1 {
-            // 4 was the default level until the fork measured level 1 as 12.5% faster ticks for
-            // 26% more wire bytes, and made it the default for both protocol families.
-            for (name, info) in [
-                (
-                    "networking.java.compression",
-                    &mut self.advanced.networking.java.compression.info,
-                ),
-                (
-                    "networking.bedrock.compression",
-                    &mut self.advanced.networking.bedrock.compression.info,
-                ),
-            ] {
-                if info.level == 4 {
-                    info.level = 1;
-                    changes.push(format!("{name}.level 4 -> 1 (speed-tuned default)"));
-                }
-            }
-        }
-        self.config_version = CONFIG_VERSION;
-        changes.push(format!("config_version -> {CONFIG_VERSION}"));
-        Some(format!(
-            "pumpkin.toml migrated: {}. Put a value back in the file if you want it and the migration will leave it alone.",
-            changes.join(", ")
-        ))
-    }
+    pub anti_xray: AntiXrayConfig,
 }
 
 impl<'de> FromToml<'de> for PumpkinConfig {
@@ -162,17 +108,15 @@ impl<'de> FromToml<'de> for PumpkinConfig {
             .table_helper(ctx)?
             .optional("telemetry")
             .unwrap_or_default();
-        // Absent in files written before versioning existed, which is exactly what marks them for
-        // migration.
-        let config_version: u32 = item
+        let anti_xray = item
             .table_helper(ctx)?
-            .optional("config_version")
+            .optional("anti_xray")
             .unwrap_or_default();
         Ok(Self {
             basic,
             advanced,
             telemetry,
-            config_version,
+            anti_xray,
         })
     }
 }
@@ -185,14 +129,11 @@ impl LoadConfiguration for PumpkinConfig {
         Path::new("pumpkin.toml")
     }
 
-    fn migrate(&mut self) -> Option<String> {
-        self.apply_migrations()
-    }
-
     fn validate(&self) {
         self.basic.validate();
         self.advanced.validate();
         self.telemetry.validate();
+        self.anti_xray.validate();
 
         let Some(min_vd) = NonZero::new(2) else {
             return;
@@ -459,33 +400,20 @@ pub trait LoadConfiguration {
                 }
             };
 
-            let (mut merged_config, changed, diagnostics) =
+            let (merged_config, changed, diagnostics) =
                 parse_configuration::<Self>(&file_content, &path);
             for diagnostic in &diagnostics {
                 eprintln!("{diagnostic}");
             }
 
-            // A file that failed to parse is left untouched: migrating half-understood settings
-            // would overwrite the player's own values with defaults.
-            let migration = if diagnostics.is_empty() {
-                merged_config.migrate()
-            } else {
-                None
-            };
-
-            if diagnostics.is_empty() && (changed || migration.is_some()) {
-                if let Some(message) = &migration {
-                    println!("{message}");
-                }
-                if changed {
-                    let file_name = path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |f| f.to_string_lossy().into_owned(),
-                    );
-                    println!(
-                        "{file_name} changed because values were missing. The missing values were filled with default values."
-                    );
-                }
+            if changed && diagnostics.is_empty() {
+                let file_name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |f| f.to_string_lossy().into_owned(),
+                );
+                println!(
+                    "{file_name} changed because values were missing. The missing values were filled with default values."
+                );
                 match toml::to_string(&merged_config) {
                     Ok(toml_str) => {
                         if let Err(err) = fs::write(&path, toml_str) {
@@ -533,15 +461,6 @@ pub trait LoadConfiguration {
 
         config.validate();
         config
-    }
-
-    /// Applies one-time migrations to a configuration just read from disk.
-    ///
-    /// The default does nothing. Returning a message means the file changed: it is written back and
-    /// the message is printed, so a change the player did not make is explained rather than silent.
-    fn migrate(&mut self) -> Option<String> {
-        let _ = self;
-        None
     }
 
     /// Returns the path to the configuration file relative to the config directory.
@@ -634,10 +553,7 @@ fn configuration_error(path: &Path, source: &str, error: &toml_spanner::Error) -
 mod tests {
     use toml::from_str;
 
-    use super::{
-        BasicConfiguration, CONFIG_VERSION, LoadConfiguration, PumpkinConfig, fs,
-        parse_configuration,
-    };
+    use super::{BasicConfiguration, LoadConfiguration, PumpkinConfig, fs, parse_configuration};
     use pumpkin_util::GameMode;
 
     #[test]
@@ -739,49 +655,6 @@ mod tests {
         assert!(changed);
         assert_eq!(config.basic.default_gamemode, GameMode::Creative);
         assert!(config.basic.force_gamemode);
-    }
-
-    #[test]
-    fn old_config_migrates_the_compression_level_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(PumpkinConfig::get_path());
-        // A file written before level 1 became the default: no config_version, compression level 4.
-        fs::write(
-            &path,
-            "default_level_name = \"kids\"\n[networking.java.compression]\nlevel = 4\n",
-        )
-        .unwrap();
-
-        let loaded = PumpkinConfig::load(dir.path());
-        assert_eq!(loaded.advanced.networking.java.compression.info.level, 1);
-        assert_eq!(loaded.config_version, CONFIG_VERSION);
-        assert_eq!(loaded.basic.default_level_name, "kids");
-        let written = fs::read_to_string(&path).unwrap();
-        assert!(written.contains("config_version = 1"), "{written}");
-
-        // Setting 4 back by hand keeps it: the migration only runs for files below the current
-        // version, so a deliberate choice is not undone on the next start.
-        let pinned =
-            format!("config_version = {CONFIG_VERSION}\n[networking.java.compression]\nlevel = 4\n");
-        fs::write(&path, &pinned).unwrap();
-        let reloaded = PumpkinConfig::load(dir.path());
-        assert_eq!(reloaded.advanced.networking.java.compression.info.level, 4);
-        assert_eq!(reloaded.config_version, CONFIG_VERSION);
-    }
-
-    #[test]
-    fn fresh_config_is_written_at_the_current_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(PumpkinConfig::get_path());
-
-        let loaded = PumpkinConfig::load(dir.path());
-        assert_eq!(loaded.config_version, CONFIG_VERSION);
-        assert_eq!(loaded.advanced.networking.java.compression.info.level, 1);
-        let written = fs::read_to_string(&path).unwrap();
-        assert!(
-            written.contains(&format!("config_version = {CONFIG_VERSION}")),
-            "{written}"
-        );
     }
 
     #[test]
