@@ -18,6 +18,8 @@ use thiserror::Error;
 
 pub mod format;
 pub mod io;
+/// Anti-x-ray obfuscation of the blocks a player is not meant to see.
+pub mod anti_xray;
 pub mod palette;
 
 // TODO
