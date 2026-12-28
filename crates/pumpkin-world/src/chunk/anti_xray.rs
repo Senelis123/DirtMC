@@ -66,6 +66,99 @@ pub fn obfuscate_section(
     rewritten
 }
 
+/// A flat, section-major copy of a chunk's block states, used for the exposure test.
+///
+/// The copy is made once per chunk revision, not once per player. Anything outside this chunk
+/// counts as exposed: a border block is then never hidden on a guess about a neighbour chunk we
+/// cannot see from here. The cost is that a block whose only opening is in the next chunk keeps
+/// its real identity, which is a far smaller hole than hiding a block the player can plainly see.
+pub struct ChunkStates {
+    states: Vec<BlockStateId>,
+    sections: usize,
+}
+
+impl ChunkStates {
+    /// An all-air chunk of `sections` sections.
+    #[must_use]
+    pub fn new(sections: usize) -> Self {
+        Self {
+            states: vec![BlockStateId(0); sections * SECTION_BLOCKS],
+            sections,
+        }
+    }
+
+    /// The states of one section, indexed as [`SECTION_BLOCKS`] describes.
+    #[must_use]
+    pub fn section(&self, section: usize) -> &[BlockStateId] {
+        let start = section * SECTION_BLOCKS;
+        &self.states[start..start + SECTION_BLOCKS]
+    }
+
+    /// Replaces one section.
+    pub fn set_section(&mut self, section: usize, states: &[BlockStateId]) {
+        assert_eq!(states.len(), SECTION_BLOCKS, "a section holds 4096 blocks");
+        let start = section * SECTION_BLOCKS;
+        self.states[start..start + SECTION_BLOCKS].copy_from_slice(states);
+    }
+
+    /// Whether the block at `(section, index)` can be reached from air within `radius` blocks.
+    ///
+    /// `opaque` decides what counts as a wall, so the caller can say that lava hides what is
+    /// behind it while air does not.
+    #[must_use]
+    pub fn exposed(
+        &self,
+        section: usize,
+        index: usize,
+        radius: u8,
+        opaque: impl Fn(BlockStateId) -> bool,
+    ) -> bool {
+        let x = index & 15;
+        let z = (index >> 4) & 15;
+        let y = index >> 8;
+        let reach = i32::from(radius);
+        for dy in -reach..=reach {
+            for dz in -reach..=reach {
+                for dx in -reach..=reach {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    let nz = z as i32 + dz;
+                    let ny = y as i32 + dy;
+                    if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
+                        return true;
+                    }
+                    let neighbour = if ny < 0 {
+                        match section.checked_sub(1) {
+                            Some(previous) => {
+                                let base = previous * SECTION_BLOCKS;
+                                self.states[base + (15 << 8 | nz as usize << 4 | nx as usize)]
+                            }
+                            None => return true,
+                        }
+                    } else if ny > 15 {
+                        match section.checked_add(1) {
+                            Some(next) if next < self.sections => {
+                                let base = next * SECTION_BLOCKS;
+                                self.states[base + (0 << 8 | nz as usize << 4 | nx as usize)]
+                            }
+                            _ => return true,
+                        }
+                    } else {
+                        let base = section * SECTION_BLOCKS;
+                        self.states[base + (ny as usize << 8 | nz as usize << 4 | nx as usize)]
+                    };
+                    if !opaque(neighbour) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +210,49 @@ mod tests {
         let first = obfuscate_section(&section(&states, false), |_| false).expect("a change");
         let second = obfuscate_section(&section(&states, false), |_| false).expect("a change");
         assert_eq!(first, second);
+    }
+
+    fn solid(id: BlockStateId) -> bool {
+        id != BlockStateId(0)
+    }
+
+    #[test]
+    fn a_block_beside_air_is_exposed() {
+        let mut chunk = ChunkStates::new(2);
+        let mut states = vec![STONE; SECTION_BLOCKS];
+        states[5] = DIAMOND;
+        states[6] = BlockStateId(0);
+        chunk.set_section(0, &states);
+        assert!(chunk.exposed(0, 5, 1, solid));
+    }
+
+    #[test]
+    fn a_block_inside_stone_is_not_exposed() {
+        let mut chunk = ChunkStates::new(2);
+        let states = vec![STONE; SECTION_BLOCKS];
+        chunk.set_section(0, &states);
+        assert!(!chunk.exposed(0, 5, 1, solid));
+    }
+
+    #[test]
+    fn a_block_on_the_chunk_border_counts_as_exposed() {
+        let mut chunk = ChunkStates::new(1);
+        let states = vec![STONE; SECTION_BLOCKS];
+        chunk.set_section(0, &states);
+        // x = 0, y = 0, z = 0: the neighbour below is outside this chunk.
+        assert!(chunk.exposed(0, 0, 1, solid));
+    }
+
+    #[test]
+    fn the_vertical_neighbour_section_is_consulted() {
+        let mut chunk = ChunkStates::new(2);
+        chunk.set_section(0, &vec![STONE; SECTION_BLOCKS]);
+        let mut upper = vec![STONE; SECTION_BLOCKS];
+        upper[5] = BlockStateId(0);
+        chunk.set_section(1, &upper);
+        // y = 15 in section 0 sees the y = 0 block of section 1, which is air at index 5.
+        let index = 15 << 8 | 5;
+        assert!(chunk.exposed(0, index, 1, solid));
     }
 
     #[test]
