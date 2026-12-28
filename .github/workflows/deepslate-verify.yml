@@ -1478,18 +1478,21 @@ jobs:
             echo "GEN_BENCH_FOUND=${name}:${bin}"
           done
 
-      - name: Time the generation stages
+      - name: Time and profile each generation stage
         shell: bash
         run: |
           set -euo pipefail
-          "$GEN_BENCH_BIN_chunk" --sample-size 10 --measurement-time 5 --warm-up-time 2 2>&1 \
-            | grep -E 'time:|^overworld' | sed 's/^/GEN_STAGE /' || true
-
-      - name: Profile full chunk generation
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$PERF_BINARY" record -F 999 -o gen.data -- "$GEN_BENCH_BIN_chunk_gen" --profile-time 20
-          "$PERF_BINARY" report --stdio -i gen.data --sort dso,symbol --percent-limit 0.3 > gen-report.txt
-          awk 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 40) { print "GEN_TOP " $0; shown++ } }' gen-report.txt
-          echo "GEN_ROWS=$(grep -c '%' gen-report.txt)"
+          # Criterion's --profile-time mode returned in 0.03 s per benchmark here, which left 101
+          # samples for the whole run. Each stage now runs in its normal measurement mode under perf,
+          # one at a time, so the samples belong to that stage and the time line is a real estimate.
+          for stage in full_chunk_generation biomes_generation noise_generation surface_generation \
+                       carvers_generation features_generation structure_starts_generation \
+                       structure_references_generation lighting_generation level_chunk_conversion; do
+            "$PERF_BINARY" record -F 999 -o "gen-$stage.data" -- \
+              "$GEN_BENCH_BIN_chunk_gen" "$stage" --sample-size 10 --measurement-time 8 --warm-up-time 2 \
+              > "gen-$stage.out" 2>&1 || true
+            grep -E 'time:' "gen-$stage.out" | sed "s/^/GEN_TIME $stage /" || true
+            "$PERF_BINARY" report --stdio -i "gen-$stage.data" --sort dso,symbol --percent-limit 1.0 > "gen-$stage.txt"
+            awk -v stage="$stage" 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 12) { print "GEN_TOP " stage " " $0; shown++ } }' "gen-$stage.txt"
+            echo "GEN_SAMPLES $stage $(grep -c '%' "gen-$stage.txt")"
+          done
