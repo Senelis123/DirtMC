@@ -82,22 +82,12 @@ impl ClientPacket for CChunkData<'_> {
         // Snapshot NBT separately so the section and pending-entity locks never overlap.
         let mut entities_buf = Vec::new();
         let trials = self.write_block_entities(&mut entities_buf, *version)?;
-        let mut sections_buf = Vec::new();
+        let sections_buf = self.encoded_sections()?;
         {
             let block_sections =
                 chunk.section.block_sections.read().map_err(|_| {
                     WritingError::Message("block_sections read lock poisoned".into())
                 })?;
-            for (section_index, block_palette) in block_sections.iter().enumerate() {
-                sections_buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
-                sections_buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
-                write_palette(&mut sections_buf, block_palette.convert_network())?;
-
-                let biomes = self.biomes.get(section_index).ok_or_else(|| {
-                    WritingError::Message(format!("no upscaled biomes for section {section_index}"))
-                })?;
-                write_palette(&mut sections_buf, biomes.convert_network())?;
-            }
             for mut trial in trials {
                 if trial.is_active(&block_sections, chunk.section.min_y) {
                     trial.tag.put_long("next_mob_spawns_at", trial.next);
@@ -117,7 +107,7 @@ impl ClientPacket for CChunkData<'_> {
                 sections_buf.len()
             ))
         })?)?;
-        write.write_slice(&sections_buf)?;
+        write.write_slice(sections_buf.as_ref())?;
 
         write.write_slice(&entities_buf)?;
 
@@ -127,6 +117,37 @@ impl ClientPacket for CChunkData<'_> {
 }
 
 impl CChunkData<'_> {
+    /// The block and biome section payload, encoded once per chunk revision.
+    ///
+    /// Every player that receives a chunk used to rebuild it: per-section counts, block palette
+    /// packing and biome palette packing, which is the bulk of this packet's cost with many
+    /// players online. It only changes when the chunk's sections change, so the chunk keeps it
+    /// until its revision moves.
+    fn encoded_sections(&self) -> Result<std::sync::Arc<[u8]>, WritingError> {
+        let sections = &self.chunk.section;
+        let revision = sections.revision();
+        if let Some(cached) = sections.cached_encoded_sections(revision) {
+            return Ok(cached);
+        }
+        let mut buf = Vec::new();
+        {
+            let block_sections = sections.block_sections.read().map_err(|_| {
+                WritingError::Message("block_sections read lock poisoned".into())
+            })?;
+            for (section_index, block_palette) in block_sections.iter().enumerate() {
+                buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
+                buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
+                write_palette(&mut buf, block_palette.convert_network())?;
+
+                let biomes = self.biomes.get(section_index).ok_or_else(|| {
+                    WritingError::Message(format!("no upscaled biomes for section {section_index}"))
+                })?;
+                write_palette(&mut buf, biomes.convert_network())?;
+            }
+        }
+        Ok(sections.store_encoded_sections(revision, buf.into()))
+    }
+
     fn write_block_entities(
         &self,
         mut write: impl Write,
