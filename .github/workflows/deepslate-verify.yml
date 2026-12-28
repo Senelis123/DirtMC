@@ -1591,8 +1591,9 @@ jobs:
           set -euo pipefail
           # compare_pregen_terrain.py reads .mca region files through lz4.block, which the image
           # does not ship; without it the run dies before the first server starts.
-          python3 -m pip install --user --break-system-packages lz4 || python3 -m pip install --user lz4
-          python3 -c 'import lz4.block; print("LZ4_OK")'
+          # The region reader needs both: lz4 for the chunk payloads and nbtlib for the chunk NBT.
+          python3 -m pip install --user --break-system-packages lz4 nbtlib || python3 -m pip install --user lz4 nbtlib
+          python3 -c 'import lz4.block, nbtlib; print("PREGEN_DEPS_OK")'
           out="$RUNNER_TEMP/frozen"
           python3 benchmark_pregen_full.py "$out/pregen-spec.json" "$out/pregen" \
             --repeat "$PREGEN_REPEAT" --cpus "$PREGEN_CPUS" --distinct-cores --discard-worlds
