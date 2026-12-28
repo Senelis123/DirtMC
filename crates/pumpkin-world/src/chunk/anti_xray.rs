@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sealed_border_ore_is_hidden_when_the_neighbour_chunk_is_read() {
+    fn a_border_ore_is_exposed_by_air_in_the_neighbour_chunk() {
         // Ore at the very edge of chunk 0,0; the only opening is in chunk -1,0.
         let mut world = stone_world();
         world.0.insert((0, 64, 0), DIAMOND);
