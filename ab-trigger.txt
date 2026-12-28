@@ -1,3 +1,4 @@
 base A/B trigger
 run 2
 pregen parent-comparison run 2026-12-28T14:39:35Z
+gen profile run 2026-12-28T16:00:27Z
