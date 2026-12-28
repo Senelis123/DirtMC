@@ -782,8 +782,8 @@ jobs:
   profile:
     # Started by a commit message containing [profile]. This repository allows only this workflow file
     # to run on push, so the profile rides in it like the A/B does. It profiles the integrated build at
-    # the same calibrated load the comparison grid uses, with perf attached to the server the harness
-    # itself starts, and rolls the samples up by subsystem. It measures; it claims no speedup.
+    # two loads, with perf attached to the server the harness itself starts, and rolls the samples up by
+    # module and by subsystem. It measures; it claims no speedup.
     if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[profile]')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -796,7 +796,7 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       RUSTFLAGS: -C target-cpu=x86-64-v3
-      LOAD: '90'
+      LOADS: '60 90'
     steps:
       - name: Check out the harness from this branch
         shell: bash
@@ -834,7 +834,7 @@ jobs:
               exit 1
             fi
           done
-          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated
+          sha256sum "$RUNNER_TEMP"/pumpkin-integrated
           echo "PROFILE_BINARIES_FROM_CACHE=${{ steps.binary-cache.outputs.cache-hit == 'true' }}"
 
       - name: Install perf and let it sample this user's processes
@@ -866,7 +866,6 @@ jobs:
           python3 prepare_frozen_runtime.py "$out/assets" \
             --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
             --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
-          sha256sum "$RUNNER_TEMP"/pumpkin-integrated "$out/assets/swarm"
           python3 - "$out/assets" <<'PY'
           import json, sys
           from pathlib import Path
@@ -891,96 +890,121 @@ jobs:
           print(f'PROFILE_FIXTURE_REGIONS={len(overworld)} PROFILE_FIXTURE_CHUNKS={entries}')
           PY
 
-      - name: Profile the integrated build across the steady window
+      - name: Profile the integrated build at each load
         working-directory: harness
         shell: bash
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/frozen"
-          python3 benchmark_sustained.py "$out/assets/profile-builds.json" "$out/assets/swarm" "$out/profile" \
-            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 1 \
-            --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence \
-            --perf-record "$out/perf-integrated.data"
-          ls -l "$out/perf-integrated.data"
-          python3 - "$out/profile/results.json" <<'PY'
+          for load in $LOADS; do
+            python3 benchmark_sustained.py "$out/assets/profile-builds.json" "$out/assets/swarm" "$out/profile-$load" \
+              --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 1 \
+              --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence \
+              --perf-record "$out/perf-$load.data"
+            ls -l "$out/perf-$load.data"
+            python3 - "$out/profile-$load/results.json" "$load" <<'PY'
           import json, sys
           from pathlib import Path
           row = json.loads(Path(sys.argv[1]).read_text())[0]
           perf = row.get('perf') or {}
-          print('PROFILE_RUN=' + json.dumps({k: row.get(k) for k in ('valid', 'bots', 'label')}))
+          print('PROFILE_LOAD=' + sys.argv[2] + ' valid=' + str(row.get('valid')))
           print('PROFILE_PERF_RETURNCODE=' + str(perf.get('returncode')))
           if row.get('fixed_window'):
-              window = row['fixed_window']
-              print(f"PROFILE_LOAD mspt_median={window['rolling_mspt_median']:.2f} tps={window['game_tps']:.3f} "
-                    f"server_cpu={window['server_cpu_pct_one_core']:.2f}%")
+              w = row['fixed_window']
+              print(f"PROFILE_WINDOW load={sys.argv[2]} mspt_median={w['rolling_mspt_median']:.2f} "
+                    f"tps={w['game_tps']:.3f} server_cpu={w['server_cpu_pct_one_core']:.2f}%")
           if perf.get('output'):
               print('PROFILE_PERF_OUTPUT=' + perf['output'].strip().replace('\n', ' | '))
           PY
+          done
 
-      - name: Roll the samples up by subsystem
+      - name: Roll both profiles up by module and subsystem
         if: always()
         working-directory: harness
         shell: bash
         run: |
           set -uo pipefail
           out="$RUNNER_TEMP/frozen"
-          test -f "$out/perf-integrated.data" || { echo 'PROFILE_FAILED=perf produced no file' >&2; exit 1; }
-          python3 - "$out/perf-integrated.data" <<'PY'
+          args=""
+          for load in $LOADS; do
+            test -f "$out/perf-$load.data" || { echo "PROFILE_FAILED=no perf file for load $load" >&2; exit 1; }
+            args="$args $load:$out/perf-$load.data"
+          done
+          python3 - $args <<'PY'
           import os, re, subprocess, sys
-          from pathlib import Path
 
-          data = Path(sys.argv[1])
           perf = os.environ.get('PERF_BINARY') or 'perf'
-          done = subprocess.run([perf, 'report', '--stdio', '-i', str(data), '--percent-limit', '0.05'],
-                                capture_output=True, text=True)
-          if done.returncode != 0:
-              raise SystemExit('PROFILE_FAILED=perf report failed: ' + (done.stderr or done.stdout)[-800:])
-          lines = done.stdout.splitlines()
-          for line in lines[:8]:
-              if line.startswith('#'):
-                  print('PERF_HEADER=' + line.lstrip('# ').strip())
           row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+(\S+)\s+(\S+)\s+(\[[a-zA-Z.]+\])\s+(.*)$')
-          symbols = []
-          for line in lines:
-              m = row.match(line)
-              if m:
-                  symbols.append((float(m.group(1)), m.group(2), m.group(3), m.group(4), m.group(5).strip()))
-          if not symbols:
-              raise SystemExit('PROFILE_FAILED=no symbol rows in the report')
-          total = sum(s[0] for s in symbols)
-          print(f'PROFILE_SYMBOLS={len(symbols)} listed_percent={total:.1f}')
+          crate = re.compile(r'(pumpkin_[a-z_0-9]+)::([a-z_0-9]+)')
+          alloc = ('malloc', 'free', 'calloc', 'realloc', 'memcpy', 'memmove', 'memset',
+                   'operator new', 'operator delete')
 
           def bucket(symbol, dso):
               name = symbol.lower()
-              alloc = ('malloc', 'free', 'calloc', 'realloc', 'memcpy', 'memmove', 'memset', 'operator new', 'operator delete')
               if any(a in name for a in alloc) or 'libc' in dso.lower():
                   return 'allocator and memory copy'
               if 'pumpkin' not in name and 'pumpkin' not in dso.lower():
                   return 'other libraries and kernel'
-              if 'redstone' in name:
-                  return 'redstone'
+              if 'zlib' in name or 'deflate' in name or 'compress' in name:
+                  return 'chunk compression'
+              if 'biome' in name:
+                  return 'biome resolution'
               if 'block_entity' in name:
                   return 'block entities'
+              if 'redstone' in name:
+                  return 'redstone'
+              if 'entity_tracker' in name or 'broadcast' in name or 'update_player_in_view' in name:
+                  return 'entity tracking and broadcast'
               if 'entity' in name:
-                  return 'entities'
-              if 'chunk' in name or 'light' in name:
-                  return 'chunk and light'
+                  return 'entities other'
+              if 'palette' in name or 'chunk' in name or 'light' in name:
+                  return 'chunk sections and palettes'
+              if 'net' in name or 'protocol' in name or 'outgoing' in name or 'codec' in name or 'serial' in name:
+                  return 'networking and serialisation'
               if 'block' in name:
                   return 'blocks and block updates'
-              if 'net' in name or 'protocol' in name or 'serial' in name or 'codec' in name:
-                  return 'networking and serialisation'
               return 'other pumpkin'
 
-          buckets = {}
-          for percent, command, dso, kind, symbol in symbols:
-              buckets.setdefault(bucket(symbol, dso), 0.0)
-              buckets[bucket(symbol, dso)] += percent
-          print('PROFILE_TOP_SYMBOLS')
-          for percent, command, dso, kind, symbol in symbols[:40]:
-              print(f'  {percent:6.2f}%  {dso[:28]:28s}  {symbol[:110]}')
-          print('PROFILE_BUCKETS')
-          for name, percent in sorted(buckets.items(), key=lambda kv: -kv[1]):
-              print(f'  {percent:6.2f}%  {name}')
-          print('PROFILE_NOTE=percentages are of the listed symbols only, sampled at 999 Hz over the '
-                'steady window of one integrated-build run; they rank where per-tick CPU goes and are not a speed claim')
+          summaries = {}
+          for spec in sys.argv[1:]:
+              load, path = spec.split(':', 1)
+              done = subprocess.run([perf, 'report', '--stdio', '-i', path, '--percent-limit', '0.05'],
+                                    capture_output=True, text=True)
+              if done.returncode != 0:
+                  raise SystemExit('PROFILE_FAILED=perf report failed for load ' + load + ': '
+                                   + (done.stderr or done.stdout)[-600:])
+              symbols = [m.groups() for m in (row.match(line) for line in done.stdout.splitlines()) if m]
+              if not symbols:
+                  raise SystemExit('PROFILE_FAILED=no symbol rows for load ' + load)
+              rows = [(float(p), c, d, k, s.strip()) for p, c, d, k, s in symbols]
+              listed = sum(r[0] for r in rows)
+              modules, buckets = {}, {}
+              for percent, command, dso, kind, symbol in rows:
+                  match = crate.search(symbol)
+                  modules[match.group(0) if match else 'not pumpkin'] = modules.get(match.group(0) if match else 'not pumpkin', 0.0) + percent
+                  buckets[bucket(symbol, dso)] = buckets.get(bucket(symbol, dso), 0.0) + percent
+              print(f'PROFILE_LOAD={load} symbols={len(rows)} listed_percent={listed:.1f}')
+              print(f'PROFILE_MODULES load={load}')
+              for name, percent in sorted(modules.items(), key=lambda kv: -kv[1])[:14]:
+                  print(f'  {percent:6.2f}%  {name}')
+              print(f'PROFILE_BUCKETS load={load}')
+              for name, percent in sorted(buckets.items(), key=lambda kv: -kv[1]):
+                  print(f'  {percent:6.2f}%  {name}')
+              print(f'PROFILE_TOP load={load}')
+              for percent, command, dso, kind, symbol in rows[:15]:
+                  print(f'  {percent:6.2f}%  {symbol[:120]}')
+              summaries[load] = (buckets, listed, len(rows))
+
+          loads = list(summaries)
+          if len(loads) > 1:
+              print('PROFILE_COMPARE buckets, percent of listed samples')
+              names = sorted({n for buckets, _, _ in summaries.values() for n in buckets},
+                             key=lambda n: -sum(b.get(n, 0.0) for b, _, _ in summaries.values()))
+              header = '  '.join(f'load {l:>4s}' for l in loads)
+              print(f'  {"subsystem":34s}  {header}')
+              for name in names:
+                  values = '  '.join(f'{summaries[l][0].get(name, 0.0):8.2f}' for l in loads)
+                  print(f'  {name:34s}  {values}')
+          print('PROFILE_NOTE=flat symbols at 999 Hz over the steady window of one integrated-build run per load; '
+                'perf itself costs CPU, so the load column is the load offered, not the load achieved')
           PY
