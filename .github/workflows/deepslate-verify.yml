@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   frozen-comparison:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]') && !contains(github.event.head_commit.message, '[lvl]')
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]') && !contains(github.event.head_commit.message, '[lvl]') && !contains(github.event.head_commit.message, '[gen]')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -1466,13 +1466,17 @@ jobs:
         run: |
           set -euo pipefail
           cd src
-          cargo +"$RUST_VERSION" bench --locked -p pumpkin-world --bench chunk_gen --bench chunk --no-run
+          cargo +"$RUST_VERSION" bench --locked -p pumpkin-world --bench chunk_gen --bench chunk --no-run 2>&1 | tee /tmp/bench-build.log
+          # Criterion benches are placed under target/release/build/<crate>/<hash>/out/, not deps/,
+          # so read the executable paths cargo prints instead of guessing the directory.
           for name in chunk_gen chunk; do
-            bin=$(ls -t target/release/deps/${name}-* | grep -v '\.d$' | head -1)
+            rel=$(sed -n "s|^ *Executable benches/${name}\.rs (\(.*\))$|\1|p" /tmp/bench-build.log | tail -1)
+            test -n "$rel"
+            bin="$(pwd)/$rel"
             test -x "$bin"
             echo "GEN_BENCH_BIN_${name}=$bin" >> "$GITHUB_ENV"
+            echo "GEN_BENCH_FOUND=${name}:${bin}"
           done
-          ls -la target/release/deps/ | grep -E 'chunk_gen|chunk-' | head
 
       - name: Time the generation stages
         shell: bash
