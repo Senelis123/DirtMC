@@ -66,10 +66,18 @@ jobs:
         run: |
           set -euo pipefail
           cd src
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- command
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- command 2>&1 | tee /tmp/command-tests.log
+          passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' /tmp/command-tests.log | tail -1)
+          test -n "${passed:-}" || { echo 'COMMAND_TESTS=no result line in the log' >&2; exit 1; }
+          test "$passed" -gt 0 || { echo 'COMMAND_TESTS=0 passed, the filter matched no test' >&2; exit 1; }
+          echo "COMMAND_TESTS=$passed passed"
       - name: Run the projectile hit-test tests
         shell: bash
         run: |
           set -euo pipefail
           cd src
-          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- pickable_projectile_tests
+          cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib -- pickable_projectile_tests 2>&1 | tee /tmp/projectile-tests.log
+          passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' /tmp/projectile-tests.log | tail -1)
+          test -n "${passed:-}" || { echo 'PROJECTILE_TESTS=no result line in the log' >&2; exit 1; }
+          test "$passed" -gt 0 || { echo 'PROJECTILE_TESTS=0 passed, the filter matched no test' >&2; exit 1; }
+          echo "PROJECTILE_TESTS=$passed passed"
