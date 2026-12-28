@@ -1571,9 +1571,10 @@ jobs:
           from pathlib import Path
           assets = Path(sys.argv[1])
           comparison = json.loads((assets / 'comparison-builds.json').read_text())
+          # comparison-builds.json already carries exactly the three builds wanted here.
           spec = {
-              'calcite': json.loads((assets / 'calcite.json').read_text()),
-              'stock-pumpkin': comparison['base'],
+              'calcite': comparison['calcite'],
+              'stock-pumpkin': comparison['stock-pumpkin'],
               'dirtmc': comparison['integrated'],
           }
           for label, build in spec.items():
