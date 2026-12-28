@@ -1501,6 +1501,7 @@ jobs:
             "$PERF_BINARY" report --stdio -i "gen-$stage.data" --sort dso,symbol --percent-limit 1.0 > "gen-$stage.txt"
             awk -v stage="$stage" 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 12) { print "GEN_TOP " stage " " $0; shown++ } }' "gen-$stage.txt"
             echo "GEN_SAMPLES $stage $(grep -c '%' "gen-$stage.txt")"
+            tail -n 8 "gen-$stage.out" | sed "s/^/GEN_OUT $stage /" || true
           done
 
   pregen:
