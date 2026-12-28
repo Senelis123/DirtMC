@@ -1040,7 +1040,7 @@ jobs:
     env:
       RUST_VERSION: '1.101.0'
       BEFORE_SHA: 6e8506cd2f8517887ab354eba583d948e8e73fbe
-      AFTER_SHA: bc0ba5f4ee6a436e94709c6b97091caacca07f6c
+      AFTER_SHA: bed8ca1ced92c5dcf78cdf6aa26f57c2da572e2c
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_LTO: thin
