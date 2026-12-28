@@ -122,7 +122,7 @@ def client_telemetry(lines, bots, rate, lo, hi):
 def run(spec, directory, fixture, swarm, cpus, bots, rate, warm, steady, spacing,
         allow_uninstrumented, recovery_seconds=(5,), perf_path=None):
     directory.mkdir()
-    configure(directory, spec['engine'])
+    configure(directory, spec['engine'], spec.get('toml'))
     copytree(fixture, directory / 'world', ignore=ignore_patterns('session.lock'))
     server = Server(spec['engine'], spec['argv'], directory, cpus[:1], spec.get('env'))
     duration = warm + steady + 8
