@@ -1642,6 +1642,47 @@ jobs:
           python3 benchmark_pregen_full.py "$out/pregen-spec.json" "$out/pregen" \
             --repeat "$PREGEN_REPEAT" --cpus "$PREGEN_CPUS" --distinct-cores --discard-worlds --balanced
 
+      - name: Install perf for the generation profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" || true
+          candidate=$(command -v perf || true)
+          if test -z "$candidate" || ! "$candidate" --version >/dev/null 2>&1; then
+            candidate=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          fi
+          test -n "$candidate"
+          "$candidate" --version
+          echo "PERF_BINARY=$candidate" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          sudo sysctl -w kernel.perf_event_max_sample_rate=100000 || true
+          echo "PERF_LIMITS paranoid=$(cat /proc/sys/kernel/perf_event_paranoid) max_sample_rate=$(cat /proc/sys/kernel/perf_event_max_sample_rate)"
+
+      - name: Profile this branch's own generation run
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A criterion bench measures one iteration and its trace is dominated by one-time setup,
+          # so the profile comes from the real run: one build, one trial, 1024 chunks on one pinned core.
+          out="$RUNNER_TEMP/frozen"
+          python3 - "$out/pregen-spec.json" "$out/pregen-profile-spec.json" <<'PY'
+          import json, sys
+          spec = json.loads(open(sys.argv[1]).read())
+          only = {'dirtmc': spec['dirtmc']}
+          open(sys.argv[2], 'w').write(json.dumps(only, indent=2) + '\n')
+          print('PROFILE_BUILDS=' + ','.join(only))
+          PY
+          "$PERF_BINARY" record -F 999 -g -o gen-real.data -- \
+            python3 benchmark_pregen_full.py "$out/pregen-profile-spec.json" "$out/pregen-profile" \
+              --repeat 1 --cpus 1 --distinct-cores --discard-worlds || true
+          "$PERF_BINARY" report --stdio -i gen-real.data --sort dso,symbol --percent-limit 0.5 > gen-real.txt || true
+          awk 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 30) { print "GENREAL " $0; shown++ } }' gen-real.txt || true
+          grep -E 'PREGEN ' gen-real.txt || true
+
       - name: Summarise wall time, CPU and peak memory
         shell: bash
         run: |
