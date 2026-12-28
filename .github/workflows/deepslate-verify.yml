@@ -989,17 +989,15 @@ jobs:
               by_comm = subprocess.run([perf, 'report', '--stdio', '-i', path, '--sort', 'comm',
                                         '--percent-limit', '0.2'], capture_output=True, text=True)
               # The tick thread is the one that decides MSPT; list its own hot symbols, not the process-wide mix.
+              # The comm column is dropped by --sort dso,symbol, so read the rows raw instead of
+              # pattern-matching a fixed column layout; print rc and row count so an empty section explains itself.
               tick = subprocess.run([perf, 'report', '--stdio', '-i', path, '--comm', 'Simulation-0',
-                                     '--percent-limit', '0.2'], capture_output=True, text=True)
-              if tick.returncode == 0:
-                  print(f'PROFILE_TICK load={load}')
-                  tick_row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+\S+\s+(\S+)\s+\[[a-zA-Z.]+\]\s+(.*)$')
-                  shown = 0
-                  for line in tick.stdout.splitlines():
-                      match = tick_row.match(line)
-                      if match and shown < 25:
-                          print(f'  {float(match.group(1)):6.2f}%  {match.group(3).strip()[:110]}')
-                          shown += 1
+                                     '--sort', 'dso,symbol', '--percent-limit', '0.2'],
+                                    capture_output=True, text=True)
+              tick_rows = [l for l in tick.stdout.splitlines() if re.match(r'^\s*[0-9]+\.[0-9]+%', l)]
+              print(f'PROFILE_TICK load={load} rc={tick.returncode} rows={len(tick_rows)}')
+              for line in tick_rows[:25]:
+                  print('  ' + line.strip()[:120])
               if by_comm.returncode == 0:
                   print(f'PROFILE_THREADS load={load}')
                   comm_row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+(\S.*?)\s*$')
