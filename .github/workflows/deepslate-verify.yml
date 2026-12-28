@@ -1566,16 +1566,21 @@ jobs:
           out="$RUNNER_TEMP/frozen"
           mkdir -p "$out"
           python3 prepare_frozen_runtime.py "$out/assets"             --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity"             --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
-          python3 - "$out/assets" "$out/pregen-spec.json" <<'PY'
+          python3 - "$out/assets" "$out/pregen-spec.json" "$RUNNER_TEMP/branch/pumpkin" <<'PY'
           import json, sys
           from pathlib import Path
           assets = Path(sys.argv[1])
           comparison = json.loads((assets / 'comparison-builds.json').read_text())
-          # comparison-builds.json already carries exactly the three builds wanted here.
+          # The dirtmc entry is the branch source built in this job, not the integrated patch build,
+          # so a generation change under test is the thing being measured.
           spec = {
               'calcite': comparison['calcite'],
               'stock-pumpkin': comparison['stock-pumpkin'],
-              'dirtmc': comparison['integrated'],
+              'dirtmc': {
+                  'engine': 'pumpkin',
+                  'argv': [sys.argv[3]],
+                  'plugin': comparison['stock-pumpkin']['plugin'],
+              },
           }
           for label, build in spec.items():
               if build.get('engine') == 'pumpkin' and not build.get('plugin'):
@@ -1583,6 +1588,22 @@ jobs:
           Path(sys.argv[2]).write_text(json.dumps(spec, indent=2) + '\n')
           print('PREGEN_BUILDS=' + ','.join(spec))
           PY
+
+      - name: Build this branch's server
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          git init "$RUNNER_TEMP/branch"
+          git -C "$RUNNER_TEMP/branch" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/branch" fetch --depth=1 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/branch" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/branch" rev-parse HEAD)" = "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/branch"
+          cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
+          test -x target/release/pumpkin
+          cp target/release/pumpkin "$RUNNER_TEMP/branch/pumpkin"
+          sha256sum "$RUNNER_TEMP/branch/pumpkin"
 
       - name: Generate the same chunks on each build
         working-directory: harness
