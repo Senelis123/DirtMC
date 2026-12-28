@@ -984,6 +984,17 @@ jobs:
                   modules[match.group(0) if match else 'not pumpkin'] = modules.get(match.group(0) if match else 'not pumpkin', 0.0) + percent
                   buckets[bucket(symbol, dso)] = buckets.get(bucket(symbol, dso), 0.0) + percent
               print(f'PROFILE_LOAD={load} symbols={len(rows)} listed_percent={listed:.1f}')
+              # Which thread the samples ran on decides whether the tick thread is the bottleneck or
+              # whether it is waiting while other threads burn the same core.
+              by_comm = subprocess.run([perf, 'report', '--stdio', '-i', path, '--sort', 'comm',
+                                        '--percent-limit', '0.2'], capture_output=True, text=True)
+              if by_comm.returncode == 0:
+                  print(f'PROFILE_THREADS load={load}')
+                  comm_row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+(\S.*?)\s*$')
+                  for line in by_comm.stdout.splitlines():
+                      match = comm_row.match(line)
+                      if match and not line.lstrip().startswith('#'):
+                          print(f'  {float(match.group(1)):6.2f}%  {match.group(2)[:60]}')
               print(f'PROFILE_MODULES load={load}')
               for name, percent in sorted(modules.items(), key=lambda kv: -kv[1])[:14]:
                   print(f'  {percent:6.2f}%  {name}')
