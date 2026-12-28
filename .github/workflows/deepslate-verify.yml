@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   frozen-comparison:
-    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]')
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]') && !contains(github.event.head_commit.message, '[lvl]')
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -1257,4 +1257,142 @@ jobs:
                 f'spread={spread*100:.1f}% tps={median(tps):.3f} cpu={median(cpu):.2f}% runs={len(valid)}')
           print(f'CCAL_CI95=about +/-{(1.96 * (spread / 2) / (len(valid) ** 0.5)) * 100:.1f}% of the median from this spread alone')
           print('CCAL_NOTE=one build, one load, one runner; this tightens the Calcite row of the comparison grid and is not a new comparison')
+          PY
+
+  level-sweep:
+    # Started by a commit message containing [lvl]. One binary, three configs: the default level, the
+    # fastest level, and compression effectively off. This measures how much of the 22% compression cost
+    # is level-dependent and what it costs in bytes on the wire. It is a tradeoff measurement, not a fix.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[lvl]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '90'
+      REPEAT: '4'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach FETCH_HEAD
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Prepare the pinned clients and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lvl"
+          mkdir "$out"
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "LVL_NO_CACHE=1 pumpkin-$tree is missing; run the frozen comparison first" >&2
+              exit 1
+            fi
+          done
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          comparison = json.loads((root / 'comparison-builds.json').read_text())
+          base = dict(comparison['integrated'])
+          sweep = {}
+          for label, fragment in (('level-default', ''),
+                                  ('level-1', '[networking.java.compression]\nlevel=1\n'),
+                                  ('compression-off', '[networking.java.compression]\nthreshold=2097152\n')):
+              variant = dict(base)
+              if fragment:
+                  variant['toml'] = fragment
+              sweep[label] = variant
+          (root / 'level-sweep.json').write_text(json.dumps(sweep, indent=2) + '\n')
+          print('LVL_BUILDS=' + ','.join(sweep))
+          print('LVL_NOTE=one binary, three configs; level-default is the shipped default of 4')
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} regions, {entries} entries')
+          print(f'LVL_FIXTURE_REGIONS={len(overworld)} LVL_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Measure the three compression settings back to back
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lvl"
+          python3 benchmark_sustained.py "$out/assets/level-sweep.json" "$out/assets/swarm" "$out/sweep" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat "$REPEAT" \
+            --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/sweep/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = [r for r in json.loads(Path(sys.argv[1]).read_text()) if r.get('valid')]
+          groups = {}
+          for row in rows:
+              groups.setdefault(row['label'], []).append(row)
+          print(f'LVL_LOAD={rows[0]["bots"]} repeats={len(rows)//max(1, len(groups))}')
+          def wire_of(rs):
+              values = [r['client_fixed_window']['received_wire_bytes_per_s'] for r in rs if r.get('client_fixed_window')]
+              return median(values) if values else 0.0
+          for label in ('level-default', 'level-1', 'compression-off'):
+              rs = groups.get(label) or []
+              if not rs:
+                  print(f'LVL_BUILD={label} MISSING')
+                  continue
+              mspt = [r['fixed_window']['rolling_mspt_median'] for r in rs]
+              cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in rs]
+              tps = [r['fixed_window']['game_tps'] for r in rs]
+              med = median(mspt)
+              spread = (max(mspt) - min(mspt)) / med
+              print(f'LVL_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% tps={median(tps):.3f} '
+                    f'cpu={median(cpu):.2f}% wire_mib_s={wire_of(rs)/1048576:.2f} runs={len(rs)}')
+          base = groups.get('level-default') or []
+          if base:
+              base_med = median(r['fixed_window']['rolling_mspt_median'] for r in base)
+              base_wire = wire_of(base)
+              for label in ('level-1', 'compression-off'):
+                  rs = groups.get(label) or []
+                  if not rs:
+                      continue
+                  med = median(r['fixed_window']['rolling_mspt_median'] for r in rs)
+                  wire = wire_of(rs)
+                  delta = (med - base_med) / base_med
+                  wire_delta = (wire - base_wire) / base_wire if base_wire else 0.0
+                  print(f'LVL_DELTA {label}: mspt {delta*100:+.1f}% wire {wire_delta*100:+.1f}% against level-default')
+          print('LVL_SUMMARY=negative mspt delta is faster; the wire delta is the bandwidth price; one binary, one load, one runner')
           PY
