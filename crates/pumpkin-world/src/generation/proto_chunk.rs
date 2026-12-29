@@ -1776,6 +1776,26 @@ impl ProtoChunk {
         clippy::panic,
         reason = "surface scheduling guarantees a complete 3x3 biome neighborhood"
     )]
+/// Temporary switch so the compiled surface program and the recursive interpreter can be compared
+/// and timed inside one binary. Off by default; set PUMPKIN_SURFACE_LEGACY=1 for the interpreter,
+/// PUMPKIN_SURFACE_VERIFY=1 to run both on every block and count disagreements.
+fn surface_legacy_mode() -> bool {
+    static LEGACY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("PUMPKIN_SURFACE_LEGACY").is_some());
+    *LEGACY
+}
+
+fn surface_verify_mode() -> bool {
+    static VERIFY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("PUMPKIN_SURFACE_VERIFY").is_some());
+    *VERIFY
+}
+
+fn surface_mismatches() -> &'static std::sync::atomic::AtomicU64 {
+    static MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &MISMATCHES
+}
+
     pub(crate) fn build_surface(
         &mut self,
         generator: &super::generator::VanillaGenerator,
@@ -1823,6 +1843,8 @@ impl ProtoChunk {
             }
         });
         context.vein_context = vein_context.as_mut();
+        let surface_program = crate::generation::surface::program::program_for(generator.surface_rule);
+        let legacy = surface_legacy_mode() || surface_verify_mode();
         let has_eroded_badlands = surface_biomes.contains_biome(Biome::ERODED_BADLANDS.id);
         let has_frozen_ocean = surface_biomes.contains_biome(Biome::FROZEN_OCEAN.id)
             || surface_biomes.contains_biome(Biome::DEEP_FROZEN_OCEAN.id);
@@ -1907,12 +1929,33 @@ impl ProtoChunk {
                     let stone_depth_below = y - min + 1;
                     context.init_vertical(stone_depth_above, stone_depth_below, y, fluid_height);
 
-                    let new_state = try_apply_material_rule(
-                        generator.surface_rule,
-                        self,
-                        &mut context,
-                        surface_height_estimate_sampler,
-                    );
+                    let new_state = if legacy {
+                        let compiled = surface_program.apply(
+                            self,
+                            &mut context,
+                            surface_height_estimate_sampler,
+                        );
+                        let interpreted = try_apply_material_rule(
+                            generator.surface_rule,
+                            self,
+                            &mut context,
+                            surface_height_estimate_sampler,
+                        );
+                        if compiled.map(|s| s.id) != interpreted.map(|s| s.id) {
+                            let count = surface_mismatches()
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if count < 8 {
+                                tracing::warn!(
+                                    "surface program mismatch at {x},{y},{z}: compiled {:?} interpreted {:?}",
+                                    compiled.map(|s| s.id),
+                                    interpreted.map(|s| s.id)
+                                );
+                            }
+                        }
+                        interpreted
+                    } else {
+                        surface_program.apply(self, &mut context, surface_height_estimate_sampler)
+                    };
 
                     if let Some(state) = new_state {
                         self.set_block_state(x, y, z, state);

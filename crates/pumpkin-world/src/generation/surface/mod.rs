@@ -11,6 +11,8 @@ use pumpkin_util::{
     random::{RandomImpl, xoroshiro128::XoroshiroSplitter},
 };
 
+pub mod program;
+
 use terrain::SurfaceTerrainBuilder;
 
 use crate::{
