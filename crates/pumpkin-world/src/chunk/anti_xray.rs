@@ -347,6 +347,85 @@ mod tests {
         assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
     }
 
+    fn flat_stone_world() -> FakeWorld {
+        let mut blocks = HashMap::new();
+        for x in -40..40 {
+            for z in -40..40 {
+                for y in 0..16 {
+                    blocks.insert((x, y, z), STONE);
+                }
+            }
+        }
+        FakeWorld(blocks)
+    }
+
+    fn section_index(x: usize, y: usize, z: usize) -> usize {
+        y << 8 | z << 4 | x
+    }
+
+    fn obfuscate_with_world(
+        states: &[BlockStateId],
+        world: &FakeWorld,
+    ) -> Option<Vec<BlockStateId>> {
+        let section = SectionObfuscation {
+            states,
+            hidden: &[DIAMOND],
+            replacements: &[STONE],
+            seed: 7,
+            above_max_height: false,
+            has_hidden: true,
+        };
+        obfuscate_section(&section, |index| {
+            exposed_in_world(
+                world,
+                0,
+                0,
+                index & 15,
+                (index >> 8) as i32,
+                (index >> 4) & 15,
+                1,
+                solid,
+            )
+        })
+    }
+
+    #[test]
+    fn a_sealed_border_ore_is_hidden_end_to_end() {
+        // The ore sits at the very edge of chunk 0,0 and nothing opens onto it, not even in the
+        // neighbouring chunk, so the payload a player receives must not contain it.
+        let mut world = flat_stone_world();
+        let index = section_index(0, 5, 0);
+        world.0.insert((0, 5, 0), DIAMOND);
+        let mut states = vec![STONE; SECTION_BLOCKS];
+        states[index] = DIAMOND;
+        let out = obfuscate_with_world(&states, &world).expect("the border ore must be rewritten");
+        assert_eq!(out[index], STONE);
+    }
+
+    #[test]
+    fn a_border_ore_open_to_the_neighbour_chunk_stays_visible() {
+        // The same ore, but the neighbouring chunk has air against it, so the player can see it
+        // and hiding it would be a lie the client can disprove.
+        let mut world = flat_stone_world();
+        let index = section_index(0, 5, 0);
+        world.0.insert((0, 5, 0), DIAMOND);
+        world.0.insert((-1, 5, 0), BlockStateId(0));
+        let mut states = vec![STONE; SECTION_BLOCKS];
+        states[index] = DIAMOND;
+        assert!(obfuscate_with_world(&states, &world).is_none());
+    }
+
+    #[test]
+    fn an_interior_ore_is_hidden_end_to_end() {
+        let mut world = flat_stone_world();
+        let index = section_index(8, 5, 8);
+        world.0.insert((8, 5, 8), DIAMOND);
+        let mut states = vec![STONE; SECTION_BLOCKS];
+        states[index] = DIAMOND;
+        let out = obfuscate_with_world(&states, &world).expect("the ore must be rewritten");
+        assert_eq!(out[index], STONE);
+    }
+
     #[test]
     fn a_section_without_hidden_blocks_costs_nothing() {
         let states = vec![STONE; 16];
