@@ -38,6 +38,7 @@ pub async fn run(options: DedicatedServerOptions) {
     let vanilla_data = VanillaData::load();
 
     pumpkin_core::init_logger(&config.advanced);
+    pumpkin_core::net::chunk_sender::set_anti_xray_config(&config.anti_xray);
 
     if let Some(target_arg) = options.convert_world {
         let anvil_default = match &config.advanced.world.chunk {

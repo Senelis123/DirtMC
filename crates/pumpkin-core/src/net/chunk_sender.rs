@@ -1225,6 +1225,34 @@ mod tests {
     }
 }
 
+/// The anti-xray settings the server started with, and the permission that bypasses them.
+#[derive(Debug)]
+pub struct AntiXrayRuntime {
+    pub params: Arc<AntiXrayParams>,
+    pub bypass_permission: String,
+}
+
+static ANTI_XRAY: std::sync::OnceLock<Option<Arc<AntiXrayRuntime>>> =
+    std::sync::OnceLock::new();
+
+/// Records the anti-xray settings at startup. A second call is ignored: the settings are read
+/// once and then shared, so a reload cannot leave half the server on different block lists.
+pub fn set_anti_xray_config(config: &pumpkin_config::AntiXrayConfig) {
+    let runtime = config.enabled.then(|| {
+        Arc::new(AntiXrayRuntime {
+            params: Arc::new(resolve_anti_xray_params(config)),
+            bypass_permission: config.bypass_permission.clone(),
+        })
+    });
+    let _ = ANTI_XRAY.set(runtime);
+}
+
+/// The anti-xray settings recorded at startup, or `None` when the feature is off.
+#[must_use]
+pub fn anti_xray_runtime() -> Option<Arc<AntiXrayRuntime>> {
+    ANTI_XRAY.get().and_then(std::clone::Clone::clone)
+}
+
 /// Resolves the configured anti-xray block names into block states.
 ///
 /// A name that does not exist in this version is dropped rather than failing the payload: the
@@ -1276,6 +1304,6 @@ impl NeighbourBlocks for LoadedNeighbours<'_> {
 /// A per-chunk seed, so two chunks do not repeat the same replacement pattern.
 fn obfuscation_seed(world_seed: i64, pos: Vector2<i32>) -> u64 {
     let mixed = (pos.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (pos.z as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        ^ (pos.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     (world_seed as u64).wrapping_add(mixed)
 }

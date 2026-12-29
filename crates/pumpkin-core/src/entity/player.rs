@@ -3835,22 +3835,15 @@ impl Player {
         };
 
         let view_distance = self.watched_section.load().view_distance;
-        let anti_xray = if server.advanced_config.anti_xray.enabled {
-            Some(std::sync::Arc::new(
-                crate::net::chunk_sender::resolve_anti_xray_params(
-                    &server.advanced_config.anti_xray,
-                ),
-            ))
-        } else {
-            None
-        };
+        let anti_xray = crate::net::chunk_sender::anti_xray_runtime();
         // A player who may see the real blocks keeps the plain payload.
-        let obfuscate = anti_xray.is_some()
-            && !server.permission_manager.has_permission(
+        let obfuscate = anti_xray.as_ref().is_some_and(|runtime| {
+            !server.permission_manager.has_permission(
                 &self.gameprofile.id,
-                &server.advanced_config.anti_xray.bypass_permission,
+                &runtime.bypass_permission,
                 self.permission_lvl.load(),
-            );
+            )
+        });
         let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             None
         } else {
@@ -3861,7 +3854,7 @@ impl Player {
                     view_distance,
                     epoch,
                     version,
-                    anti_xray.clone(),
+                    anti_xray.as_ref().map(|runtime| runtime.params.clone()),
                 )
             })
         };
