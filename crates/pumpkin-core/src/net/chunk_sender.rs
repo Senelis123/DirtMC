@@ -1314,6 +1314,8 @@ fn obfuscation_seed(world_seed: i64, pos: Vector2<i32>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// A stone block with a diamond ore sealed inside it, at the chunk origin.
     fn sealed_ore_chunk(position: Vector2<i32>) -> Arc<ChunkData> {
         use pumpkin_data::Block;
