@@ -1310,7 +1310,10 @@ fn obfuscation_seed(world_seed: i64, pos: Vector2<i32>) -> u64 {
     let mixed = (pos.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (pos.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     (world_seed as u64).wrapping_add(mixed)
+}
 
+#[cfg(test)]
+mod tests {
     /// A stone block with a diamond ore sealed inside it, at the chunk origin.
     fn sealed_ore_chunk(position: Vector2<i32>) -> Arc<ChunkData> {
         use pumpkin_data::Block;
