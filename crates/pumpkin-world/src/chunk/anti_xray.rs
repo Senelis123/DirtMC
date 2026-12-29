@@ -8,6 +8,12 @@
 use pumpkin_data::BlockStateId;
 
 /// One section is 16 x 16 x 16 blocks, indexed `y << 8 | z << 4 | x`.
+///
+/// Built with explicit grouping: `y as usize << 8` parses as turbofish, not a shift.
+const fn block_index(x: usize, y: usize, z: usize) -> usize {
+    (y << 8) | (z << 4) | x
+}
+
 pub const SECTION_BLOCKS: usize = 4096;
 
 /// A deterministic value for one block position, stable across resends of the same chunk.
@@ -82,8 +88,10 @@ impl ChunkStates {
     #[must_use]
     pub fn new(sections: usize) -> Self {
         Self {
-            states: vec![BlockStateId::new(0).expect("air is a registered block state");
-                sections * SECTION_BLOCKS],
+            states: vec![
+                BlockStateId::new(0).expect("air is a registered block state");
+                sections * SECTION_BLOCKS
+            ],
             sections,
         }
     }
@@ -134,7 +142,7 @@ impl ChunkStates {
                         match section.checked_sub(1) {
                             Some(previous) => {
                                 let base = previous * SECTION_BLOCKS;
-                                self.states[base + (15 << 8 | nz as usize << 4 | nx as usize)]
+                                self.states[base + block_index(nx as usize, 15, nz as usize)]
                             }
                             None => return true,
                         }
@@ -142,13 +150,13 @@ impl ChunkStates {
                         match section.checked_add(1) {
                             Some(next) if next < self.sections => {
                                 let base = next * SECTION_BLOCKS;
-                                self.states[base + (0 << 8 | nz as usize << 4 | nx as usize)]
+                                self.states[base + block_index(nx as usize, 0, nz as usize)]
                             }
                             _ => return true,
                         }
                     } else {
                         let base = section * SECTION_BLOCKS;
-                        self.states[base + (ny as usize << 8 | nz as usize << 4 | nx as usize)]
+                        self.states[base + block_index(nx as usize, ny as usize, nz as usize)]
                     };
                     if !opaque(neighbour) {
                         return true;
@@ -208,7 +216,7 @@ pub fn exposed_in_world(
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use std::collections::HashMap;
 
     fn air() -> BlockStateId {
         BlockStateId::new(0).expect("air is a registered block state")
@@ -222,60 +230,83 @@ mod tests {
         BlockStateId::new(2).expect("diamond ore is a registered block state")
     }
 
-    fn section(states: &[BlockStateId], above: bool) -> SectionObfuscation<'_> {
-        SectionObfuscation {
-            states,
-            hidden: &[DIAMOND],
-            replacements: &[STONE],
-            seed: 42,
-            above_max_height: above,
-            has_hidden: states.contains(&DIAMOND),
+    fn solid(id: BlockStateId) -> bool {
+        id != air()
+    }
+
+    /// Holds the hidden and replacement slices so a section can borrow them for its lifetime.
+    struct Fixture {
+        hidden: [BlockStateId; 1],
+        replacements: [BlockStateId; 1],
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                hidden: [diamond()],
+                replacements: [stone()],
+            }
+        }
+
+        fn section<'a>(
+            &'a self,
+            states: &'a [BlockStateId],
+            above: bool,
+        ) -> SectionObfuscation<'a> {
+            SectionObfuscation {
+                states,
+                hidden: &self.hidden,
+                replacements: &self.replacements,
+                seed: 42,
+                above_max_height: above,
+                has_hidden: states.contains(&self.hidden[0]),
+            }
         }
     }
 
     #[test]
     fn a_hidden_block_behind_stone_is_replaced() {
-        let states = vec![STONE; 8];
-        let mut states = states;
-        states[3] = DIAMOND;
-        let out = obfuscate_section(&section(&states, false), |_| false).expect("a change");
-        assert_eq!(out[3], STONE);
-        assert_eq!(out[0], STONE);
+        let fixture = Fixture::new();
+        let mut states = vec![stone(); 8];
+        states[3] = diamond();
+        let out = obfuscate_section(&fixture.section(&states, false), |_| false).expect("a change");
+        assert_eq!(out[3], stone());
+        assert_eq!(out[0], stone());
     }
 
     #[test]
     fn an_exposed_hidden_block_is_left_alone() {
-        let mut states = vec![STONE; 8];
-        states[3] = DIAMOND;
-        assert!(obfuscate_section(&section(&states, false), |index| index == 3).is_none());
+        let fixture = Fixture::new();
+        let mut states = vec![stone(); 8];
+        states[3] = diamond();
+        assert!(obfuscate_section(&fixture.section(&states, false), |index| index == 3).is_none());
     }
 
     #[test]
     fn a_section_above_the_height_limit_is_untouched() {
-        let mut states = vec![STONE; 8];
-        states[3] = DIAMOND;
-        assert!(obfuscate_section(&section(&states, true), |_| false).is_none());
+        let fixture = Fixture::new();
+        let mut states = vec![stone(); 8];
+        states[3] = diamond();
+        assert!(obfuscate_section(&fixture.section(&states, true), |_| false).is_none());
     }
 
     #[test]
     fn the_replacement_is_stable_across_resends() {
-        let mut states = vec![STONE; 16];
-        states[3] = DIAMOND;
-        states[9] = DIAMOND;
-        let first = obfuscate_section(&section(&states, false), |_| false).expect("a change");
-        let second = obfuscate_section(&section(&states, false), |_| false).expect("a change");
+        let fixture = Fixture::new();
+        let mut states = vec![stone(); 16];
+        states[3] = diamond();
+        states[9] = diamond();
+        let first = obfuscate_section(&fixture.section(&states, false), |_| false).expect("a change");
+        let second =
+            obfuscate_section(&fixture.section(&states, false), |_| false).expect("a change");
         assert_eq!(first, second);
-    }
-
-    fn solid(id: BlockStateId) -> bool {
-        id != air()
     }
 
     #[test]
     fn a_block_beside_air_is_exposed() {
         let mut chunk = ChunkStates::new(2);
-        let mut states = vec![STONE; SECTION_BLOCKS];
-        states[5] = DIAMOND;
+        let mut states = vec![stone(); SECTION_BLOCKS];
+        states[5] = diamond();
         states[6] = air();
         chunk.set_section(0, &states);
         assert!(chunk.exposed(0, 5, 1, solid));
@@ -284,7 +315,7 @@ mod tests {
     #[test]
     fn a_block_inside_stone_is_not_exposed() {
         let mut chunk = ChunkStates::new(2);
-        let states = vec![STONE; SECTION_BLOCKS];
+        let states = vec![stone(); SECTION_BLOCKS];
         chunk.set_section(0, &states);
         assert!(!chunk.exposed(0, 5, 1, solid));
     }
@@ -292,7 +323,7 @@ mod tests {
     #[test]
     fn a_block_on_the_chunk_border_counts_as_exposed() {
         let mut chunk = ChunkStates::new(1);
-        let states = vec![STONE; SECTION_BLOCKS];
+        let states = vec![stone(); SECTION_BLOCKS];
         chunk.set_section(0, &states);
         // x = 0, y = 0, z = 0: the neighbour below is outside this chunk.
         assert!(chunk.exposed(0, 0, 1, solid));
@@ -301,16 +332,14 @@ mod tests {
     #[test]
     fn the_vertical_neighbour_section_is_consulted() {
         let mut chunk = ChunkStates::new(2);
-        chunk.set_section(0, &vec![STONE; SECTION_BLOCKS]);
-        let mut upper = vec![STONE; SECTION_BLOCKS];
+        chunk.set_section(0, &vec![stone(); SECTION_BLOCKS]);
+        let mut upper = vec![stone(); SECTION_BLOCKS];
         upper[5] = air();
         chunk.set_section(1, &upper);
         // y = 15 in section 0 sees the y = 0 block of section 1, which is air at index 5.
         let index = 15 << 8 | 5;
         assert!(chunk.exposed(0, index, 1, solid));
     }
-
-    use std::collections::HashMap;
 
     struct FakeWorld(HashMap<(i32, i32, i32), BlockStateId>);
 
@@ -325,36 +354,11 @@ mod tests {
         for x in -40..40 {
             for z in -40..40 {
                 for y in 60..70 {
-                    blocks.insert((x, y, z), STONE);
+                    blocks.insert((x, y, z), stone());
                 }
             }
         }
         FakeWorld(blocks)
-    }
-
-    #[test]
-    fn a_border_ore_is_exposed_by_air_in_the_neighbour_chunk() {
-        // Ore at the very edge of chunk 0,0; the only opening is in chunk -1,0.
-        let mut world = stone_world();
-        world.0.insert((0, 64, 0), DIAMOND);
-        world.0.insert((-1, 64, 0), air());
-        assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
-    }
-
-    #[test]
-    fn a_border_ore_with_no_opening_anywhere_is_not_exposed() {
-        let mut world = stone_world();
-        world.0.insert((0, 64, 0), DIAMOND);
-        assert!(!exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
-    }
-
-    #[test]
-    fn an_unloaded_neighbour_counts_as_exposed() {
-        let mut blocks = HashMap::new();
-        blocks.insert((0, 64, 0), DIAMOND);
-        // Nothing around it is known, so the reader reports every neighbour as unloaded.
-        let world = FakeWorld(blocks);
-        assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
     }
 
     fn flat_stone_world() -> FakeWorld {
@@ -362,7 +366,7 @@ mod tests {
         for x in -40..40 {
             for z in -40..40 {
                 for y in 0..16 {
-                    blocks.insert((x, y, z), STONE);
+                    blocks.insert((x, y, z), stone());
                 }
             }
         }
@@ -370,21 +374,15 @@ mod tests {
     }
 
     fn section_index(x: usize, y: usize, z: usize) -> usize {
-        y << 8 | z << 4 | x
+        block_index(x, y, z)
     }
 
     fn obfuscate_with_world(
         states: &[BlockStateId],
         world: &FakeWorld,
     ) -> Option<Vec<BlockStateId>> {
-        let section = SectionObfuscation {
-            states,
-            hidden: &[DIAMOND],
-            replacements: &[STONE],
-            seed: 7,
-            above_max_height: false,
-            has_hidden: true,
-        };
+        let fixture = Fixture::new();
+        let section = fixture.section(states, false);
         obfuscate_section(&section, |index| {
             exposed_in_world(
                 world,
@@ -400,16 +398,41 @@ mod tests {
     }
 
     #[test]
+    fn a_border_ore_is_exposed_by_air_in_the_neighbour_chunk() {
+        // Ore at the very edge of chunk 0,0; the only opening is in chunk -1,0.
+        let mut world = stone_world();
+        world.0.insert((0, 64, 0), diamond());
+        world.0.insert((-1, 64, 0), air());
+        assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
+    }
+
+    #[test]
+    fn a_border_ore_with_no_opening_anywhere_is_not_exposed() {
+        let mut world = stone_world();
+        world.0.insert((0, 64, 0), diamond());
+        assert!(!exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
+    }
+
+    #[test]
+    fn an_unloaded_neighbour_counts_as_exposed() {
+        let mut blocks = HashMap::new();
+        blocks.insert((0, 64, 0), diamond());
+        // Nothing around it is known, so the reader reports every neighbour as unloaded.
+        let world = FakeWorld(blocks);
+        assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
+    }
+
+    #[test]
     fn a_sealed_border_ore_is_hidden_end_to_end() {
         // The ore sits at the very edge of chunk 0,0 and nothing opens onto it, not even in the
         // neighbouring chunk, so the payload a player receives must not contain it.
         let mut world = flat_stone_world();
         let index = section_index(0, 5, 0);
-        world.0.insert((0, 5, 0), DIAMOND);
-        let mut states = vec![STONE; SECTION_BLOCKS];
-        states[index] = DIAMOND;
+        world.0.insert((0, 5, 0), diamond());
+        let mut states = vec![stone(); SECTION_BLOCKS];
+        states[index] = diamond();
         let out = obfuscate_with_world(&states, &world).expect("the border ore must be rewritten");
-        assert_eq!(out[index], STONE);
+        assert_eq!(out[index], stone());
     }
 
     #[test]
@@ -418,10 +441,10 @@ mod tests {
         // and hiding it would be a lie the client can disprove.
         let mut world = flat_stone_world();
         let index = section_index(0, 5, 0);
-        world.0.insert((0, 5, 0), DIAMOND);
+        world.0.insert((0, 5, 0), diamond());
         world.0.insert((-1, 5, 0), air());
-        let mut states = vec![STONE; SECTION_BLOCKS];
-        states[index] = DIAMOND;
+        let mut states = vec![stone(); SECTION_BLOCKS];
+        states[index] = diamond();
         assert!(obfuscate_with_world(&states, &world).is_none());
     }
 
@@ -429,17 +452,17 @@ mod tests {
     fn an_interior_ore_is_hidden_end_to_end() {
         let mut world = flat_stone_world();
         let index = section_index(8, 5, 8);
-        world.0.insert((8, 5, 8), DIAMOND);
-        let mut states = vec![STONE; SECTION_BLOCKS];
-        states[index] = DIAMOND;
+        world.0.insert((8, 5, 8), diamond());
+        let mut states = vec![stone(); SECTION_BLOCKS];
+        states[index] = diamond();
         let out = obfuscate_with_world(&states, &world).expect("the ore must be rewritten");
-        assert_eq!(out[index], STONE);
+        assert_eq!(out[index], stone());
     }
 
     #[test]
     fn a_section_without_hidden_blocks_costs_nothing() {
-        let states = vec![STONE; 16];
-        assert!(obfuscate_section(&section(&states, false), |_| false).is_none());
-
+        let fixture = Fixture::new();
+        let states = vec![stone(); 16];
+        assert!(obfuscate_section(&fixture.section(&states, false), |_| false).is_none());
     }
 }
