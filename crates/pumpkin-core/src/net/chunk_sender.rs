@@ -1313,7 +1313,7 @@ fn obfuscation_seed(world_seed: i64, pos: Vector2<i32>) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+mod anti_xray_payload_tests {
     use super::*;
 
     /// A stone block with a diamond ore sealed inside it, at the chunk origin.
