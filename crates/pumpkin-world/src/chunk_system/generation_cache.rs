@@ -291,31 +291,9 @@ impl GenerationCache for Cache {
         }
     }
     fn set_block_state(&mut self, pos: &Vector3<i32>, block_state: &BlockState) {
-        let dx = (pos.x >> 4) - self.x;
-        let dz = (pos.z >> 4) - self.z;
-        if dx < 0 || dx >= self.size || dz < 0 || dz >= self.size {
-            return;
-        }
-        match &mut self.chunks[(dx * self.size + dz) as usize] {
-            Chunk::Proto(chunk) => chunk.set_block_state(pos.x, pos.y, pos.z, block_state),
-            // A feature that crosses a chunk border has to land even when the neighbour has already
-            // finished, which is what vanilla's ImposterProtoChunk does by delegating the write to the
-            // level chunk it wraps. Dropping the write instead made the same seed produce different
-            // worlds depending on which chunk finished first, and left every border poorer in
-            // features than vanilla.
-            Chunk::Level(chunk) => {
-                let replaced = chunk.set_block_absolute_y(
-                    (pos.x & 15) as usize,
-                    pos.y,
-                    (pos.z & 15) as usize,
-                    block_state.id,
-                );
-                if replaced != block_state.id {
-                    chunk
-                        .dirty
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+        // Vanilla ImposterProtoChunk exposes finished neighbors for reads only.
+        if let Some(chunk) = self.get_chunk_mut(pos.x >> 4, pos.z >> 4) {
+            chunk.set_block_state(pos.x, pos.y, pos.z, block_state);
         }
     }
 
