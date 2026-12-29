@@ -82,7 +82,8 @@ impl ChunkStates {
     #[must_use]
     pub fn new(sections: usize) -> Self {
         Self {
-            states: vec![BlockStateId(0); sections * SECTION_BLOCKS],
+            states: vec![BlockStateId::new(0).expect("air is a registered block state");
+                sections * SECTION_BLOCKS],
             sections,
         }
     }
@@ -209,8 +210,17 @@ mod tests {
     use super::*;
 
 
-    const STONE: BlockStateId = BlockStateId(1);
-    const DIAMOND: BlockStateId = BlockStateId(2);
+    fn air() -> BlockStateId {
+        BlockStateId::new(0).expect("air is a registered block state")
+    }
+
+    fn stone() -> BlockStateId {
+        BlockStateId::new(1).expect("stone is a registered block state")
+    }
+
+    fn diamond() -> BlockStateId {
+        BlockStateId::new(2).expect("diamond ore is a registered block state")
+    }
 
     fn section(states: &[BlockStateId], above: bool) -> SectionObfuscation<'_> {
         SectionObfuscation {
@@ -258,7 +268,7 @@ mod tests {
     }
 
     fn solid(id: BlockStateId) -> bool {
-        id != BlockStateId(0)
+        id != air()
     }
 
     #[test]
@@ -266,7 +276,7 @@ mod tests {
         let mut chunk = ChunkStates::new(2);
         let mut states = vec![STONE; SECTION_BLOCKS];
         states[5] = DIAMOND;
-        states[6] = BlockStateId(0);
+        states[6] = air();
         chunk.set_section(0, &states);
         assert!(chunk.exposed(0, 5, 1, solid));
     }
@@ -293,7 +303,7 @@ mod tests {
         let mut chunk = ChunkStates::new(2);
         chunk.set_section(0, &vec![STONE; SECTION_BLOCKS]);
         let mut upper = vec![STONE; SECTION_BLOCKS];
-        upper[5] = BlockStateId(0);
+        upper[5] = air();
         chunk.set_section(1, &upper);
         // y = 15 in section 0 sees the y = 0 block of section 1, which is air at index 5.
         let index = 15 << 8 | 5;
@@ -327,7 +337,7 @@ mod tests {
         // Ore at the very edge of chunk 0,0; the only opening is in chunk -1,0.
         let mut world = stone_world();
         world.0.insert((0, 64, 0), DIAMOND);
-        world.0.insert((-1, 64, 0), BlockStateId(0));
+        world.0.insert((-1, 64, 0), air());
         assert!(exposed_in_world(&world, 0, 0, 0, 64, 0, 1, solid));
     }
 
@@ -409,7 +419,7 @@ mod tests {
         let mut world = flat_stone_world();
         let index = section_index(0, 5, 0);
         world.0.insert((0, 5, 0), DIAMOND);
-        world.0.insert((-1, 5, 0), BlockStateId(0));
+        world.0.insert((-1, 5, 0), air());
         let mut states = vec![STONE; SECTION_BLOCKS];
         states[index] = DIAMOND;
         assert!(obfuscate_with_world(&states, &world).is_none());
