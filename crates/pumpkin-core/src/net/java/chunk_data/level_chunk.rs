@@ -26,6 +26,11 @@ pub struct CChunkData<'a> {
     pub chunk: &'a ChunkData,
     pub biomes: &'a [SectionBiomePalette],
     pub has_skylight: bool,
+    /// Block sections to send instead of the chunk's own, for an obfuscated payload.
+    ///
+    /// `None` sends the real sections. An obfuscated payload carries a rewritten copy of the
+    /// sections that hold hidden blocks, so it is never cached on the chunk.
+    pub override_sections: Option<&'a [BlockPalette]>,
 }
 
 impl MultiVersionJavaPacket for CChunkData<'_> {
@@ -45,6 +50,23 @@ impl<'a> CChunkData<'a> {
             chunk,
             biomes,
             has_skylight,
+            override_sections: None,
+        }
+    }
+
+    /// The same chunk, with these block sections in place of its own.
+    #[must_use]
+    pub const fn with_sections(
+        chunk: &'a ChunkData,
+        biomes: &'a [SectionBiomePalette],
+        has_skylight: bool,
+        sections: &'a [BlockPalette],
+    ) -> Self {
+        Self {
+            chunk,
+            biomes,
+            has_skylight,
+            override_sections: Some(sections),
         }
     }
 }
@@ -124,28 +146,40 @@ impl CChunkData<'_> {
     /// players online. It only changes when the chunk's sections change, so the chunk keeps it
     /// until its revision moves.
     fn encoded_sections(&self) -> Result<std::sync::Arc<[u8]>, WritingError> {
+        if let Some(over) = self.override_sections {
+            return Ok(Self::encode_sections(self.biomes, over)?.into());
+        }
         let sections = &self.chunk.section;
         let revision = sections.revision();
         if let Some(cached) = sections.cached_encoded_sections(revision) {
             return Ok(cached);
         }
-        let mut buf = Vec::new();
-        {
+        let buf = {
             let block_sections = sections.block_sections.read().map_err(|_| {
                 WritingError::Message("block_sections read lock poisoned".into())
             })?;
-            for (section_index, block_palette) in block_sections.iter().enumerate() {
-                buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
-                buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
-                write_palette(&mut buf, block_palette.convert_network())?;
-
-                let biomes = self.biomes.get(section_index).ok_or_else(|| {
-                    WritingError::Message(format!("no upscaled biomes for section {section_index}"))
-                })?;
-                write_palette(&mut buf, biomes.convert_network())?;
-            }
-        }
+            Self::encode_sections(self.biomes, &block_sections)?
+        };
         Ok(sections.store_encoded_sections(revision, buf.into()))
+    }
+
+    /// The block and biome section payload for these block sections.
+    fn encode_sections(
+        biomes: &[SectionBiomePalette],
+        block_sections: &[BlockPalette],
+    ) -> Result<Vec<u8>, WritingError> {
+        let mut buf = Vec::new();
+        for (section_index, block_palette) in block_sections.iter().enumerate() {
+            buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
+            buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
+            write_palette(&mut buf, block_palette.convert_network())?;
+
+            let section_biomes = biomes.get(section_index).ok_or_else(|| {
+                WritingError::Message(format!("no upscaled biomes for section {section_index}"))
+            })?;
+            write_palette(&mut buf, section_biomes.convert_network())?;
+        }
+        Ok(buf)
     }
 
     fn write_block_entities(

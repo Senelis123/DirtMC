@@ -213,6 +213,100 @@ pub fn exposed_in_world(
     false
 }
 
+use crate::chunk::ChunkData;
+use crate::chunk::palette::BlockPalette;
+
+/// The anti-xray settings a chunk encoder needs, with the block names already resolved.
+#[derive(Clone, Debug)]
+pub struct AntiXrayParams {
+    /// Block states a player must not be able to locate.
+    pub hidden: Vec<BlockStateId>,
+    /// Block states a hidden block may be replaced with.
+    pub replacements: Vec<BlockStateId>,
+    /// How many blocks a hidden block may be from a non-opaque block and still count as exposed.
+    pub radius: u8,
+    /// Highest Y at which obfuscation still applies.
+    pub max_block_height: i32,
+    /// Whether lava hides what is behind it.
+    pub lava_obscures: bool,
+    /// The lava block state, when `lava_obscures` is false and lava must be seen through.
+    pub lava: Option<BlockStateId>,
+}
+
+/// Rewrites the block sections of one chunk for a client that must not see hidden blocks.
+///
+/// Returns `None` when the chunk needs no change, so the caller can keep the plain payload and
+/// pay nothing. Sections that hold no hidden block are shared with the plain payload, so a chunk
+/// with a single ore section copies one section, not the whole chunk.
+#[must_use]
+pub fn obfuscated_sections(
+    chunk: &ChunkData,
+    params: &AntiXrayParams,
+    seed: u64,
+    neighbours: &dyn NeighbourBlocks,
+) -> Option<Vec<BlockPalette>> {
+    if params.hidden.is_empty() || params.replacements.is_empty() {
+        return None;
+    }
+    let air = BlockStateId::new(0).expect("air is a registered block state");
+    let lava = params.lava;
+    let opaque = move |id: BlockStateId| {
+        if id == air {
+            return false;
+        }
+        params.lava_obscures || Some(id) != lava
+    };
+    let sections = chunk.section.block_sections.read().ok()?;
+    let mut out: Option<Vec<BlockPalette>> = None;
+    for (section_index, palette) in sections.iter().enumerate() {
+        let base_y = chunk.section.min_y + section_index as i32 * 16;
+        if base_y > params.max_block_height {
+            continue;
+        }
+        if !palette.contains_matching(|id| params.hidden.contains(&id)) {
+            continue;
+        }
+        let mut states = Vec::with_capacity(SECTION_BLOCKS);
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    states.push(palette.get(x, y, z));
+                }
+            }
+        }
+        let mut rewritten: Option<BlockPalette> = None;
+        for (index, &state) in states.iter().enumerate() {
+            if !params.hidden.contains(&state) {
+                continue;
+            }
+            let x = index & 15;
+            let z = (index >> 4) & 15;
+            let y = index >> 8;
+            if exposed_in_world(
+                neighbours,
+                chunk.x,
+                chunk.z,
+                x,
+                base_y + y as i32,
+                z,
+                params.radius,
+                opaque,
+            ) {
+                continue;
+            }
+            let choice = (position_hash(seed, index, section_index as u64)
+                % params.replacements.len() as u64) as usize;
+            rewritten
+                .get_or_insert_with(|| palette.clone())
+                .set(x, y, z, params.replacements[choice]);
+        }
+        if let Some(palette) = rewritten {
+            out.get_or_insert_with(|| sections.to_vec())[section_index] = palette;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

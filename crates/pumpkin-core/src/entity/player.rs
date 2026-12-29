@@ -3835,11 +3835,34 @@ impl Player {
         };
 
         let view_distance = self.watched_section.load().view_distance;
+        let anti_xray = if server.advanced_config.anti_xray.enabled {
+            Some(std::sync::Arc::new(
+                crate::net::chunk_sender::resolve_anti_xray_params(
+                    &server.advanced_config.anti_xray,
+                ),
+            ))
+        } else {
+            None
+        };
+        // A player who may see the real blocks keeps the plain payload.
+        let obfuscate = anti_xray.is_some()
+            && !server.permission_manager.has_permission(
+                &self.gameprofile.id,
+                &server.advanced_config.anti_xray.bypass_permission,
+                self.permission_lvl.load(),
+            );
         let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             None
         } else {
             self.chunk_sender.try_lock().ok().and_then(|mut sender| {
-                sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
+                sender.prepare_batch(
+                    &world.level,
+                    player_chunk,
+                    view_distance,
+                    epoch,
+                    version,
+                    anti_xray.clone(),
+                )
             })
         };
 
@@ -3862,7 +3885,13 @@ impl Player {
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
-                            sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
+                            sender.commit_batch(
+                                &batch,
+                                &encoded,
+                                &self.client,
+                                current_epoch,
+                                obfuscate,
+                            )
                         },
                     );
                     self.pair_entities_in_chunks(&world, &commit.sent);
