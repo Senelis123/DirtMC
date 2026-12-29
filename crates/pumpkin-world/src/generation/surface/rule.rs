@@ -18,6 +18,20 @@ pub fn try_apply_material_rule(
     context: &mut MaterialRuleContext,
     surface_height_estimate_sampler: &mut SurfaceHeightEstimateSampler,
 ) -> Option<&'static BlockState> {
+    super::counters::bump(&super::counters::RULE_CALLS);
+    let applied = try_apply_material_rule_inner(rule, chunk, context, surface_height_estimate_sampler);
+    if applied.is_some() {
+        super::counters::bump(&super::counters::RULE_MATCHES);
+    }
+    applied
+}
+
+fn try_apply_material_rule_inner(
+    rule: &MaterialRule,
+    chunk: &mut ProtoChunk,
+    context: &mut MaterialRuleContext,
+    surface_height_estimate_sampler: &mut SurfaceHeightEstimateSampler,
+) -> Option<&'static BlockState> {
     match rule {
         MaterialRule::Badlands(_badlands) => Some(BadLandsMaterialRule::try_apply(context)),
         MaterialRule::Block(block) => Some(BlockMaterialRule::try_apply(block.result_state)),

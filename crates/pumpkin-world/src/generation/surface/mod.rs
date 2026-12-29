@@ -299,17 +299,39 @@ impl<'a> MaterialRuleContext<'a> {
     }
 }
 
+pub mod counters {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static RULE_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static RULE_MATCHES: AtomicU64 = AtomicU64::new(0);
+    pub static COND_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static NOISE_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static CHUNKS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn get(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+}
+
 pub fn test_condition(
     condition: &MaterialCondition,
     chunk: &mut ProtoChunk,
     context: &mut MaterialRuleContext,
     surface_height_estimate_sampler: &mut SurfaceHeightEstimateSampler,
 ) -> bool {
+    counters::bump(&counters::COND_CALLS);
     match condition {
         MaterialCondition::Biome(biome) => {
             BiomeMaterialCondition::test(biome.biome_is, chunk, context)
         }
         MaterialCondition::NoiseThreshold(noise_threshold) => {
+            counters::bump(&counters::NOISE_CALLS);
             test_noise_threshold(noise_threshold, context)
         }
         MaterialCondition::VerticalGradient(vertical_gradient) => {

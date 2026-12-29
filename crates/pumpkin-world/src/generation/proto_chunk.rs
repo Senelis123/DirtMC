@@ -1937,6 +1937,20 @@ impl ProtoChunk {
                 }
             }
         }
+        {
+            use std::sync::atomic::Ordering;
+            use crate::generation::surface::counters;
+            let chunks = counters::CHUNKS.fetch_add(1, Ordering::Relaxed) + 1;
+            if chunks % 128 == 0 {
+                tracing::info!(
+                    "surface counters: chunks={chunks} rule_calls={} matches={} cond_calls={} noise_calls={}",
+                    counters::get(&counters::RULE_CALLS),
+                    counters::get(&counters::RULE_MATCHES),
+                    counters::get(&counters::COND_CALLS),
+                    counters::get(&counters::NOISE_CALLS),
+                );
+            }
+        }
     }
 
     /// Places the structure pieces that reach into the center chunk, without decorating it.
