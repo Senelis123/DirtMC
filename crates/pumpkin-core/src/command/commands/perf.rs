@@ -18,6 +18,8 @@ use crate::server::perf_profiler::{
 
 const DESCRIPTION: &str = "Captures info and metrics about the game for 10 seconds.";
 const PERMISSION: &str = "minecraft:command.perf";
+const JFR_DESCRIPTION: &str = "Starts or stops a diagnostic recording of the server.";
+const JFR_PERMISSION: &str = "minecraft:command.jfr";
 
 // Bedrock has no `/perf` command, so both editions use the Java keys.
 const ALREADY_RUNNING_ERROR_TYPE: CommandErrorType<0> = CommandErrorType::new(
@@ -109,10 +111,60 @@ impl CommandExecutor for PerfStopExecutor {
     }
 }
 
+// `/jfr` is vanilla's Java Flight Recorder command. A Rust server has no JFR, so the recording is this
+// server's own tick profiler, the same one `/perf` uses: the command surface matches vanilla, the
+// recording is real, and the messages say what is produced instead of naming a format we do not write.
+struct JfrStartExecutor;
+
+impl CommandExecutor for JfrStartExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let server = context.server();
+        let current_tick = server.tick_count.load(Ordering::Relaxed);
+        if server.perf_profiler.start(current_tick).is_err() {
+            context.source.send_feedback(
+                TextComponent::text("A diagnostic recording is already running."),
+                false,
+            );
+            return Ok(0);
+        }
+        context.source.send_feedback(
+            TextComponent::text(
+                "Started a diagnostic recording. Run /jfr stop to end it. This server records tick timings, not a Java Flight Recorder file.",
+            ),
+            false,
+        );
+        Ok(0)
+    }
+}
+
+struct JfrStopExecutor;
+
+impl CommandExecutor for JfrStopExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let server = context.server();
+        let current_tick = server.tick_count.load(Ordering::Relaxed);
+        let Ok(result) = server.perf_profiler.stop(current_tick) else {
+            context.source.send_feedback(
+                TextComponent::text("No diagnostic recording is running."),
+                false,
+            );
+            return Ok(0);
+        };
+        send_stopped_feedback(&context.source, result);
+        Ok(0)
+    }
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
         DESCRIPTION,
+        PermissionDefault::Op(PermissionLvl::Four),
+    ));
+
+    registry.register_permission_or_panic(Permission::new(
+        JFR_PERMISSION,
+        JFR_DESCRIPTION,
         PermissionDefault::Op(PermissionLvl::Four),
     ));
 
@@ -121,5 +173,12 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             .requires(PERMISSION)
             .then(literal("start").executes(PerfStartExecutor))
             .then(literal("stop").executes(PerfStopExecutor)),
+    );
+
+    dispatcher.register(
+        command("jfr", JFR_DESCRIPTION)
+            .requires(JFR_PERMISSION)
+            .then(literal("start").executes(JfrStartExecutor))
+            .then(literal("stop").executes(JfrStopExecutor)),
     );
 }

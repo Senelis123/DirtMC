@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
 use tracing::{debug, warn};
 
+/// Anti-x-ray obfuscation configuration options.
+pub mod anti_xray;
+
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.
@@ -30,6 +33,7 @@ pub mod recipe;
 /// Resource pack configuration options.
 pub mod resource_pack;
 
+pub use anti_xray::AntiXrayConfig;
 pub use chat::{AntiSpamConfig, ChatConfig};
 pub use commands::{CommandOverride, CommandsConfig};
 pub use networking::auth::AuthenticationConfig;
@@ -90,6 +94,9 @@ pub struct PumpkinConfig {
     /// Anonymous telemetry configuration settings.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// Anti-x-ray obfuscation of hidden blocks in chunk packets.
+    #[serde(default)]
+    pub anti_xray: AntiXrayConfig,
 }
 
 impl<'de> FromToml<'de> for PumpkinConfig {
@@ -101,10 +108,15 @@ impl<'de> FromToml<'de> for PumpkinConfig {
             .table_helper(ctx)?
             .optional("telemetry")
             .unwrap_or_default();
+        let anti_xray = item
+            .table_helper(ctx)?
+            .optional("anti_xray")
+            .unwrap_or_default();
         Ok(Self {
             basic,
             advanced,
             telemetry,
+            anti_xray,
         })
     }
 }
@@ -121,6 +133,7 @@ impl LoadConfiguration for PumpkinConfig {
         self.basic.validate();
         self.advanced.validate();
         self.telemetry.validate();
+        self.anti_xray.validate();
 
         let Some(min_vd) = NonZero::new(2) else {
             return;
