@@ -1310,4 +1310,80 @@ fn obfuscation_seed(world_seed: i64, pos: Vector2<i32>) -> u64 {
     let mixed = (pos.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (pos.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     (world_seed as u64).wrapping_add(mixed)
+
+    /// A stone block with a diamond ore sealed inside it, at the chunk origin.
+    fn sealed_ore_chunk(position: Vector2<i32>) -> Arc<ChunkData> {
+        use pumpkin_data::Block;
+        let chunk = ChunkData::empty_sync(position.x, position.y);
+        for y in 9..=11 {
+            for x in 0..3 {
+                for z in 0..3 {
+                    chunk.set_block_absolute_y(x, y, z, Block::STONE.default_state.id);
+                }
+            }
+        }
+        chunk.set_block_absolute_y(1, 10, 1, Block::DIAMOND_ORE.default_state.id);
+        chunk
+    }
+
+    fn anti_xray_params() -> Arc<AntiXrayParams> {
+        use pumpkin_data::Block;
+        Arc::new(AntiXrayParams {
+            hidden: vec![Block::DIAMOND_ORE.default_state.id],
+            replacements: vec![Block::STONE.default_state.id],
+            radius: 1,
+            max_block_height: 320,
+            lava_obscures: true,
+            lava: None,
+        })
+    }
+
+    fn anti_xray_batch(
+        position: Vector2<i32>,
+        anti_xray: Option<Arc<AntiXrayParams>>,
+    ) -> PreparedBatch {
+        let chunk = sealed_ore_chunk(position);
+        let loaded: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>> = Arc::default();
+        loaded.insert(position, chunk.clone());
+        PreparedBatch {
+            chunks: vec![PreparedChunk { position, chunk }],
+            epoch_snapshot: 0,
+            target_version: JavaMinecraftVersion::V_1_20_2,
+            loaded_chunks: loaded,
+            biome_zoom_seed: 0,
+            has_skylight: true,
+            anti_xray,
+        }
+    }
+
+    #[test]
+    fn a_sealed_ore_produces_a_second_obfuscated_payload() {
+        let position = Vector2::new(0, 0);
+        let batch = anti_xray_batch(position, Some(anti_xray_params()));
+        let cache: DashMap<Vector2<i32>, EncodedChunk> = DashMap::default();
+        let encoded = ChunkSender::encode_batch_shared(&batch, &cache);
+        assert_eq!(encoded.len(), 1, "the chunk must encode");
+        let obfuscated = encoded[0]
+            .obfuscated
+            .as_ref()
+            .expect("a chunk holding a sealed ore must also carry an obfuscated payload");
+        assert_ne!(
+            obfuscated.as_ref(),
+            encoded[0].payload.as_ref(),
+            "the obfuscated payload must differ from the real one"
+        );
+    }
+
+    #[test]
+    fn anti_xray_off_sends_one_payload() {
+        let position = Vector2::new(0, 0);
+        let batch = anti_xray_batch(position, None);
+        let cache: DashMap<Vector2<i32>, EncodedChunk> = DashMap::default();
+        let encoded = ChunkSender::encode_batch_shared(&batch, &cache);
+        assert_eq!(encoded.len(), 1);
+        assert!(
+            encoded[0].obfuscated.is_none(),
+            "with anti-xray off there is nothing to hide"
+        );
+    }
 }
