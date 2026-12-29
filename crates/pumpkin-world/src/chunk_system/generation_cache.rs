@@ -304,7 +304,17 @@ impl GenerationCache for Cache {
             // worlds depending on which chunk finished first, and left every border poorer in
             // features than vanilla.
             Chunk::Level(chunk) => {
-                chunk.set_block_state(&BlockPos(*pos), block_state.id);
+                let replaced = chunk.set_block_absolute_y(
+                    (pos.x & 15) as usize,
+                    pos.y,
+                    (pos.z & 15) as usize,
+                    block_state.id,
+                );
+                if replaced != block_state.id {
+                    chunk
+                        .dirty
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
