@@ -451,48 +451,27 @@ impl Noise for SmearedPerlinNoise {
         y_scale: f64,
         amplitude: f32,
     ) {
-        // The three coordinate chains are independent: the x chain does not depend on z or y, the
-        // z chain not on x or y, and the y chain not on either horizontal axis. Each is therefore
-        // computed once per call instead of once per cell, which is the same arithmetic in the same
-        // order per cell, so the result is bit-identical while the inner loop only does the lerp.
-        let mut x_chain = Vec::with_capacity(volume.size_x);
-        for index_x in 0..volume.size_x {
-            let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.noise.offset_x;
-            let floor_x = floor_to_i32(x);
-            let relative_x = (x - f64::from(floor_x)) as f32;
-            x_chain.push((
-                self.noise.permute(floor_x),
-                self.noise.permute(floor_x + 1),
-                smoothstep(relative_x),
-                relative_x,
-            ));
-        }
-        let mut z_chain = Vec::with_capacity(volume.size_z);
+        let mut corners = Corners::zero();
+        let mut index = 0;
         for index_z in 0..volume.size_z {
             let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + self.noise.offset_z;
             let floor_z = floor_to_i32(z);
             let relative_z = (z - f64::from(floor_z)) as f32;
-            z_chain.push((floor_z, smoothstep(relative_z), relative_z));
-        }
-        let mut y_chain = Vec::with_capacity(volume.size_y);
-        for index_y in 0..volume.size_y {
-            let original_y = f64::from(volume.block_y(index_y)) * y_scale;
-            let y = wrap(original_y) + self.noise.offset_y;
-            let floor_y = floor_to_i32(y);
-            let relative_y = y - f64::from(floor_y);
-            y_chain.push((
-                floor_y,
-                smoothstep(relative_y as f32),
-                (relative_y - self.compute_fudge_y(original_y, relative_y)) as f32,
-            ));
-        }
-
-        let mut corners = Corners::zero();
-        let mut index = 0;
-        for &(floor_z, alpha_z, relative_z) in &z_chain {
-            for &(x0, x1, alpha_x, relative_x) in &x_chain {
+            let alpha_z = smoothstep(relative_z);
+            for index_x in 0..volume.size_x {
+                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.noise.offset_x;
+                let floor_x = floor_to_i32(x);
+                let relative_x = (x - f64::from(floor_x)) as f32;
+                let x0 = self.noise.permute(floor_x);
+                let x1 = self.noise.permute(floor_x + 1);
+                let alpha_x = smoothstep(relative_x);
                 let mut last_floor_y = i32::MIN;
-                for &(floor_y, alpha_y, fudged_relative_y) in &y_chain {
+                for index_y in 0..volume.size_y {
+                    let original_y = f64::from(volume.block_y(index_y)) * y_scale;
+                    let y = wrap(original_y) + self.noise.offset_y;
+                    let floor_y = floor_to_i32(y);
+                    let relative_y = y - f64::from(floor_y);
+                    let alpha_y = smoothstep(relative_y as f32);
                     if last_floor_y != floor_y {
                         self.noise.corners(
                             x0,
@@ -505,7 +484,10 @@ impl Noise for SmearedPerlinNoise {
                         );
                         last_floor_y = floor_y;
                     }
-                    buffer[index] += amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
+                    let fudged_relative_y =
+                        (relative_y - self.compute_fudge_y(original_y, relative_y)) as f32;
+                    buffer[index] +=
+                        amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
                     index += 1;
                 }
             }
@@ -794,105 +776,5 @@ impl Noise for NormalNoise {
     ) {
         self.stack
             .add_to_volume(buffer, volume, xz_scale, y_scale, amplitude);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::random::xoroshiro128::Xoroshiro;
-
-    /// The cell-by-cell form the hoisted loop replaced, kept as the reference it must match.
-    fn add_to_volume_cell_by_cell(
-        noise: &SmearedPerlinNoise,
-        buffer: &mut [f32],
-        volume: &DensityVolume,
-        xz_scale: f64,
-        y_scale: f64,
-        amplitude: f32,
-    ) {
-        let mut corners = Corners::zero();
-        let mut index = 0;
-        for index_z in 0..volume.size_z {
-            let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + noise.noise.offset_z;
-            let floor_z = floor_to_i32(z);
-            let relative_z = (z - f64::from(floor_z)) as f32;
-            let alpha_z = smoothstep(relative_z);
-            for index_x in 0..volume.size_x {
-                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + noise.noise.offset_x;
-                let floor_x = floor_to_i32(x);
-                let relative_x = (x - f64::from(floor_x)) as f32;
-                let x0 = noise.noise.permute(floor_x);
-                let x1 = noise.noise.permute(floor_x + 1);
-                let alpha_x = smoothstep(relative_x);
-                let mut last_floor_y = i32::MIN;
-                for index_y in 0..volume.size_y {
-                    let original_y = f64::from(volume.block_y(index_y)) * y_scale;
-                    let y = wrap(original_y) + noise.noise.offset_y;
-                    let floor_y = floor_to_i32(y);
-                    let relative_y = y - f64::from(floor_y);
-                    let alpha_y = smoothstep(relative_y as f32);
-                    if last_floor_y != floor_y {
-                        noise.noise.corners(
-                            x0,
-                            x1,
-                            floor_y,
-                            floor_z,
-                            relative_x,
-                            relative_z,
-                            &mut corners,
-                        );
-                        last_floor_y = floor_y;
-                    }
-                    let fudged_relative_y =
-                        (relative_y - noise.compute_fudge_y(original_y, relative_y)) as f32;
-                    buffer[index] +=
-                        amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
-                    index += 1;
-                }
-            }
-        }
-    }
-
-    fn sample_volume() -> DensityVolume {
-        DensityVolume::new(4, 8, 4, -16, -60, 16, 4, 8, 4)
-    }
-
-    fn seeded_noise(seed: u64) -> SmearedPerlinNoise {
-        let mut random = Xoroshiro::from_seed(seed);
-        SmearedPerlinNoise::new(&mut random, 8.0)
-    }
-
-    #[test]
-    fn the_hoisted_loop_matches_the_cell_by_cell_form() {
-        for seed in [0u64, 1, 42, u64::MAX] {
-            let noise = seeded_noise(seed);
-            let volume = sample_volume();
-            let cells = volume.size_x * volume.size_y * volume.size_z;
-            let mut hoisted = vec![0.0f32; cells];
-            let mut reference = vec![0.0f32; cells];
-            noise.add_to_volume(&mut hoisted, &volume, 0.25, 0.5, 0.7);
-            add_to_volume_cell_by_cell(&noise, &mut reference, &volume, 0.25, 0.5, 0.7);
-            for (index, (a, b)) in hoisted.iter().zip(reference.iter()).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "seed {seed} cell {index} differs: {a} vs {b}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_hoisted_loop_accumulates_into_an_existing_buffer() {
-        let noise = seeded_noise(7);
-        let volume = sample_volume();
-        let cells = volume.size_x * volume.size_y * volume.size_z;
-        let start = vec![0.5f32; cells];
-        let mut hoisted = start.clone();
-        let mut reference = start;
-        noise.add_to_volume(&mut hoisted, &volume, 0.25, 0.5, 0.7);
-        add_to_volume_cell_by_cell(&noise, &mut reference, &volume, 0.25, 0.5, 0.7);
-        assert_eq!(hoisted, reference);
     }
 }
