@@ -198,7 +198,7 @@ fn info_lines() -> [Vec<Span>; 10] {
         vec![
             Span {
                 color: Some(Color::Rgb(ORANGE)),
-                ..Span::plain("DirtMC")
+                ..Span::plain("Pumpkin")
             },
             Span::plain(" v"),
             Span::colored(CARGO_PKG_VERSION, NamedColor::Green),
@@ -208,7 +208,7 @@ fn info_lines() -> [Vec<Span>; 10] {
                 underlined: true,
                 ..Span::link(
                     GIT_HASH,
-                    &format!("https://github.com/Senelis123/DirtMC/commit/{GIT_HASH_FULL}"),
+                    &format!("https://github.com/Pumpkin-MC/Pumpkin/commit/{GIT_HASH_FULL}"),
                 )
             },
             Span::plain(")"),

@@ -3835,27 +3835,11 @@ impl Player {
         };
 
         let view_distance = self.watched_section.load().view_distance;
-        let anti_xray = crate::net::chunk_sender::anti_xray_runtime();
-        // A player who may see the real blocks keeps the plain payload.
-        let obfuscate = anti_xray.as_ref().is_some_and(|runtime| {
-            !server.permission_manager.has_permission(
-                &self.gameprofile.id,
-                &runtime.bypass_permission,
-                self.permission_lvl.load(),
-            )
-        });
         let prepared_batch = if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             None
         } else {
             self.chunk_sender.try_lock().ok().and_then(|mut sender| {
-                sender.prepare_batch(
-                    &world.level,
-                    player_chunk,
-                    view_distance,
-                    epoch,
-                    version,
-                    anti_xray.as_ref().map(|runtime| runtime.params.clone()),
-                )
+                sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
             })
         };
 
@@ -3878,13 +3862,7 @@ impl Player {
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
-                            sender.commit_batch(
-                                &batch,
-                                &encoded,
-                                &self.client,
-                                current_epoch,
-                                obfuscate,
-                            )
+                            sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
                         },
                     );
                     self.pair_entities_in_chunks(&world, &commit.sent);

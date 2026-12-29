@@ -286,16 +286,14 @@ pub fn update_power_strength(world: &Arc<World>, pos: &BlockPos) {
 
         world.set_block_state(pos, new_state_id, BlockFlags::NOTIFY_LISTENERS);
 
-        // Vanilla walks the changed wire and its six neighbours through a reusable mutable position,
-        // so nothing is allocated per power change. This is the same walk on the stack: a farm changes
-        // wire power thousands of times per tick, and a Vec here was one heap allocation each time.
-        let mut to_update = [*pos; 7];
-        for (slot, direction) in to_update.iter_mut().skip(1).zip(BlockDirection::all()) {
-            *slot = pos.offset(direction.to_offset());
+        let mut to_update = Vec::with_capacity(7);
+        to_update.push(*pos);
+        for direction in BlockDirection::all() {
+            to_update.push(pos.offset(direction.to_offset()));
         }
 
-        for block_pos in &to_update {
-            update_neighbors_at(world, block_pos, &Block::REDSTONE_WIRE);
+        for block_pos in to_update {
+            update_neighbors_at(world, &block_pos, &Block::REDSTONE_WIRE);
         }
     }
 }

@@ -816,11 +816,7 @@ impl ChunkData {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: crate::chunk::RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
-            biome_revision: std::sync::atomic::AtomicU64::new(0),
-            network_biomes: RwLock::new(None),
             min_y,
-            revision: std::sync::atomic::AtomicU64::new(0),
-            encoded_sections: RwLock::new(None),
         };
 
         let heightmaps = root_tag.get_compound("Heightmaps").map_or(
@@ -1670,11 +1666,7 @@ impl ChunkData {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: crate::chunk::RandomTickMask::from_bits(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
-            biome_revision: std::sync::atomic::AtomicU64::new(0),
-            network_biomes: RwLock::new(None),
             min_y,
-            revision: std::sync::atomic::AtomicU64::new(0),
-            encoded_sections: RwLock::new(None),
         };
         let light_engine = ChunkLight {
             block_light: block_lights.into_boxed_slice(),

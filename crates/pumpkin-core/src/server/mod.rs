@@ -248,15 +248,6 @@ impl Server {
         plugin_loaders: Vec<Arc<dyn PluginLoader>>,
     ) -> Result<Arc<Self>, WorldInfoError> {
         let permission_manager = Arc::new(PermissionManager::new());
-        // An unregistered node resolves to denied for every player, operators included, so the
-        // anti-xray bypass has to be in the registry or nobody could ever hold it.
-        if let Some(runtime) = crate::net::chunk_sender::anti_xray_runtime() {
-            let _ = permission_manager.register_permission(pumpkin_util::permission::Permission::new(
-                &runtime.bypass_permission,
-                "See real blocks instead of the anti-xray replacements.",
-                pumpkin_util::permission::PermissionDefault::Op(pumpkin_util::PermissionLvl::Four),
-            ));
-        }
         // First register the default commands. After that, plugins can put in their own.
         let command_dispatcher = ArcSwap::from_pointee(default_dispatcher(
             &permission_manager,

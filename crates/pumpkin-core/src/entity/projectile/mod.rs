@@ -6,7 +6,6 @@ use crate::world::World;
 use crate::world::game_event::GameEventContext;
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::BlockDirection;
-use pumpkin_data::entity::EntityType;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
@@ -130,29 +129,6 @@ impl ThrownItemEntity {
     }
 }
 
-/// Vanilla `Projectile.isPickable` is `is(EntityTypeTags.REDIRECTABLE_PROJECTILE)`, which in 26.4.1
-/// holds the fireball, the wind charge and the breeze wind charge, and `ShulkerBullet.isPickable` is
-/// hard-coded to true. Those four are the only projectiles another projectile may target, which is
-/// how a player or a projectile can hit or deflect them; every other projectile - snowball, egg,
-/// pearl, arrow, trident, small fireball, wither skull, llama spit - is not pickable and so is never
-/// a projectile's target.
-fn is_pickable_projectile_type(entity_type: &EntityType) -> bool {
-    entity_type == &EntityType::FIREBALL
-        || entity_type == &EntityType::WIND_CHARGE
-        || entity_type == &EntityType::BREEZE_WIND_CHARGE
-        || entity_type == &EntityType::SHULKER_BULLET
-}
-
-/// Whether `other` is a projectile that another projectile may not target.
-///
-/// `get_projectile_owner()` is `Some` for every projectile type and `None` for everything else, which
-/// is what makes this a projectile test at all.
-fn is_excluded_projectile_target(other: &dyn EntityBase) -> bool {
-    other.get_projectile_owner().is_some()
-        && !is_pickable_projectile_type(other.get_entity().entity_type)
-}
-
-
 impl ThrownItemEntity {
     /// Moves the projectile one tick and handles what it hits.
     pub fn process_tick(&self, caller: &dyn EntityBase, server: &Server) {
@@ -229,14 +205,7 @@ impl ThrownItemEntity {
     }
 
     fn can_hit_entity(&self, world: &World, other: &dyn EntityBase) -> bool {
-        // Vanilla `Entity.canBeHitByProjectile` is `isAlive() && isPickable()`. Most projectiles are
-        // not pickable, so they are never a projectile's target; the exceptions are the vanilla
-        // `minecraft:redirectable_projectile` tag and the shulker bullet, which are meant to be hit
-        // and deflected. Excluding the rest also removes the projectile-versus-projectile scan that
-        // makes a dense snowball farm grow with the square of the projectile count.
-        !is_excluded_projectile_target(other)
-            && other.can_be_hit_by_projectile()
-            && self.owner.can_hit(world, other.get_entity())
+        other.can_be_hit_by_projectile() && self.owner.can_hit(world, other.get_entity())
     }
 
     const fn get_entity(&self) -> &Entity {
@@ -798,50 +767,6 @@ impl ProjectileHit {
         match self {
             Self::Block { face, .. } => Some(*face),
             Self::Entity { .. } => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod pickable_projectile_tests {
-    use super::is_pickable_projectile_type;
-    use pumpkin_data::entity::EntityType;
-
-    /// Vanilla 26.4.1, read from the class files: `Projectile.isPickable` is
-    /// `is(EntityTypeTags.REDIRECTABLE_PROJECTILE)`, and that tag holds exactly the fireball, the
-    /// wind charge and the breeze wind charge; `ShulkerBullet.isPickable` is hard-coded to true.
-    /// Every other class in the projectile hierarchy inherits `isPickable` false, so a snowball is
-    /// never the target of another snowball - the rule that also keeps a dense snowball farm from
-    /// doing quadratic hit testing.
-    #[test]
-    fn only_redirectable_projectiles_and_shulker_bullets_are_pickable() {
-        for pickable in [
-            &EntityType::FIREBALL,
-            &EntityType::WIND_CHARGE,
-            &EntityType::BREEZE_WIND_CHARGE,
-            &EntityType::SHULKER_BULLET,
-        ] {
-            assert!(
-                is_pickable_projectile_type(pickable),
-                "entity type id {} must be pickable, vanilla allows it to be hit and deflected",
-                pickable.id
-            );
-        }
-        for not_pickable in [
-            &EntityType::SNOWBALL,
-            &EntityType::ARROW,
-            &EntityType::SPECTRAL_ARROW,
-            &EntityType::EGG,
-            &EntityType::ENDER_PEARL,
-            &EntityType::SMALL_FIREBALL,
-            &EntityType::WITHER_SKULL,
-            &EntityType::LLAMA_SPIT,
-        ] {
-            assert!(
-                !is_pickable_projectile_type(not_pickable),
-                "entity type id {} must not be pickable, vanilla never makes it a projectile target",
-                not_pickable.id
-            );
         }
     }
 }

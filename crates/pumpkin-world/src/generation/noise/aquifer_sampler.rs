@@ -398,37 +398,6 @@ impl WorldAquiferSampler {
     }
 
     #[inline]
-    fn nearest_positions(packed: &[i64; 12], pos: &Vector3<i32>) -> [(i64, i32); 4] {
-        // Sort by signed squared distance, then by source index for exact first-wins ties.
-        // Four low bits hold all 12 indices. Widen first so no i32 distance can overflow here.
-        const MISSING: i64 = (i32::MAX as i64) << 4;
-        let keys: [i64; 12] = std::array::from_fn(|i| {
-            let dx = block_pos::unpack_x(packed[i]) - pos.x;
-            let dy = block_pos::unpack_y(packed[i]) - pos.y;
-            let dz = block_pos::unpack_z(packed[i]) - pos.z;
-            let distance = dx * dx + dy * dy + dz * dz;
-            (i64::from(distance) << 4) | i as i64
-        });
-        let mut best = [MISSING; 4];
-        for key in keys {
-            let rest = best[0].max(key);
-            best[0] = best[0].min(key);
-            let key = best[1].max(rest);
-            best[1] = best[1].min(rest);
-            let rest = best[2].max(key);
-            best[2] = best[2].min(key);
-            best[3] = best[3].min(rest);
-        }
-        best.map(|key| {
-            if key == MISSING {
-                (0, i32::MAX)
-            } else {
-                (packed[(key & 15) as usize], (key >> 4) as i32)
-            }
-        })
-    }
-
-    #[inline]
     fn max_distance(i: i32, a: i32) -> f32 {
         1.0 - ((a - i).abs() as f32) / 25.0
     }
@@ -703,7 +672,38 @@ impl WorldAquiferSampler {
             return (Some(fluid_level.get_block(sample_y).default_state), false);
         };
 
-        let nearest = Self::nearest_positions(&random_positions, pos);
+        let mut nearest = [(0i64, i32::MAX); 4];
+
+        macro_rules! process {
+            ($packed:expr) => {{
+                let packed = $packed;
+                let dx = block_pos::unpack_x(packed) - sample_x;
+                let dy = block_pos::unpack_y(packed) - sample_y;
+                let dz = block_pos::unpack_z(packed) - sample_z;
+                let h = dx * dx + dy * dy + dz * dz;
+
+                if nearest[3].1 > h {
+                    nearest[3] = (packed, h);
+                    if nearest[2].1 > h {
+                        nearest[3] = nearest[2];
+                        nearest[2] = (packed, h);
+                    }
+                    if nearest[1].1 > h {
+                        nearest[2] = nearest[1];
+                        nearest[1] = (packed, h);
+                    }
+                    if nearest[0].1 > h {
+                        nearest[1] = nearest[0];
+                        nearest[0] = (packed, h);
+                    }
+                }
+            }};
+        }
+
+        // Same insertion order as the original array literal; sort behaviour is preserved.
+        for packed in random_positions {
+            process!(packed);
+        }
 
         let fluid_level2 = self.get_water_level(nearest[0].0, router, height_estimator);
         let block_state = fluid_level2.get_block(sample_y);
@@ -1883,46 +1883,6 @@ mod random_positions_and_hypot {
                 "Failed at pos={pos:?}: got {calculated}, expected {result}"
             );
         }
-    }
-
-    #[test]
-    fn nearest_positions_preserve_distance_and_first_wins_order() {
-        use crate::generation::positions::block_pos;
-        let (aquifer, _, _) = create_aquifer(&PROTO_ROUTER);
-        let mut tested = 0;
-        let mut ties = 0;
-        for x in 112i32..128 {
-            for z in 64i32..80 {
-                for y in (-64i32..=160).step_by(2) {
-                    let pos = Vector3::new(x, y, z);
-                    let Some(packed) = aquifer.random_positions_for_pos(
-                        (x - 5).div_euclid(16),
-                        (y + 1).div_euclid(12),
-                        (z - 5).div_euclid(16),
-                    ) else {
-                        continue;
-                    };
-                    let mut expected = packed.map(|p| {
-                        let dx = block_pos::unpack_x(p) - x;
-                        let dy = block_pos::unpack_y(p) - y;
-                        let dz = block_pos::unpack_z(p) - z;
-                        (p, dx * dx + dy * dy + dz * dz)
-                    });
-                    expected.sort_by_key(|entry| entry.1);
-                    ties +=
-                        usize::from(expected[..4].windows(2).any(|pair| pair[0].1 == pair[1].1));
-                    assert_eq!(
-                        WorldAquiferSampler::nearest_positions(&packed, &pos),
-                        expected[..4]
-                    );
-                    tested += 1;
-                }
-            }
-        }
-        assert!(
-            tested > 20_000 && ties > 0,
-            "tested {tested} positions and {ties} ties"
-        );
     }
 
     #[test]

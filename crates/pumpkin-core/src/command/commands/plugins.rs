@@ -65,12 +65,9 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         PermissionDefault::Op(PermissionLvl::Three),
     ));
 
-    // `/pl` is the short form server admins expect from Bukkit-family servers; vanilla has no
-    // `/plugins` command at all, so this alias is an addition, not a parity requirement.
-    dispatcher.register_with_aliases(
+    dispatcher.register(
         command("plugins", DESCRIPTION)
             .requires(PERMISSION)
             .executes(PluginsExecutor),
-        &["pl"],
     );
 }

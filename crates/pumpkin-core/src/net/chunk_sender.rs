@@ -13,8 +13,6 @@ use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::biome::cached_chunk_resolver::CachedChunkBiomeResolver;
 use pumpkin_world::chunk::ChunkData;
-use pumpkin_world::chunk::anti_xray::{AntiXrayParams, NeighbourBlocks};
-use pumpkin_data::BlockStateId;
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 use pumpkin_world::level::{Level, SyncChunk};
 
@@ -122,18 +120,12 @@ pub struct PreparedBatch {
     pub epoch_snapshot: u32,
     /// Client protocol, only for batch flow -> chunks are always encoded as `CURRENT_MC_VERSION`.
     pub target_version: JavaMinecraftVersion,
-    /// Resolved anti-xray settings, when the payload must also be built in obfuscated form.
-    pub anti_xray: Option<Arc<AntiXrayParams>>,
 }
 
 #[derive(Clone)]
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
-    /// The real payload, sent to a player allowed to see hidden blocks.
     pub payload: Bytes,
-    /// The obfuscated payload, sent to everyone else. `None` when the chunk needs no change or
-    /// anti-xray is off, in which case the real payload is sent to everyone.
-    pub obfuscated: Option<Bytes>,
     pub chunk_ref: Weak<ChunkData>,
 }
 
@@ -484,7 +476,6 @@ impl ChunkSender {
         view_distance: NonZero<u8>,
         epoch: u32,
         version: JavaMinecraftVersion,
-        anti_xray: Option<Arc<AntiXrayParams>>,
     ) -> Option<PreparedBatch> {
         self.batch_tick += 1;
         self.release_parked();
@@ -513,7 +504,6 @@ impl ChunkSender {
             has_skylight: level.world_gen.load().dimension().has_skylight,
             epoch_snapshot: epoch,
             target_version: version,
-            anti_xray,
         })
     }
 
@@ -548,7 +538,6 @@ impl ChunkSender {
                 Some(EncodedChunk {
                     position: pos,
                     payload: Bytes::from(chunk_buf),
-                    obfuscated: None,
                     chunk_ref: Arc::downgrade(chunk),
                 })
             })
@@ -590,25 +579,9 @@ impl ChunkSender {
                 let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
                 JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
 
-                let obfuscated = batch.anti_xray.as_ref().and_then(|params| {
-                    let neighbours = LoadedNeighbours {
-                        chunks: &batch.loaded_chunks,
-                    };
-                    let seed = obfuscation_seed(batch.biome_zoom_seed, pos);
-                    let sections = pumpkin_world::chunk::anti_xray::obfuscated_sections(
-                        chunk, params, seed, &neighbours,
-                    )?;
-                    let mut buf = Vec::with_capacity(32 * 1024);
-                    let packet =
-                        CChunkData::with_sections(chunk, &biomes, batch.has_skylight, &sections);
-                    JavaClient::write_packet(&packet, &mut buf).ok()?;
-                    Some(Bytes::from(buf))
-                });
-
                 let encoded = EncodedChunk {
                     position: pos,
                     payload: Bytes::from(chunk_buf),
-                    obfuscated,
                     chunk_ref: Arc::downgrade(chunk),
                 };
                 cache.insert(pos, encoded.clone());
@@ -639,7 +612,6 @@ impl ChunkSender {
         encoded_chunks: &[EncodedChunk],
         client: &ClientPlatform,
         current_epoch: u32,
-        obfuscated: bool,
     ) -> JavaCommit {
         let mut commit = JavaCommit::default();
         if current_epoch != batch.epoch_snapshot {
@@ -668,17 +640,11 @@ impl ChunkSender {
                 continue;
             }
 
-            let payload = match (obfuscated, chunk.obfuscated.as_ref()) {
-                (true, Some(hidden)) => hidden.clone(),
-                _ => chunk.payload.clone(),
-            };
-
             let enqueued = match client {
-                ClientPlatform::Java(java_client) => {
-                    java_client.try_enqueue_packet_data_tracked(payload, batch_start.as_ref())
-                }
+                ClientPlatform::Java(java_client) => java_client
+                    .try_enqueue_packet_data_tracked(chunk.payload.clone(), batch_start.as_ref()),
                 ClientPlatform::Bedrock(_) => {
-                    client.try_enqueue_packet(payload);
+                    client.try_enqueue_packet(chunk.payload.clone());
                     Enqueued::Queued
                 }
                 ClientPlatform::SimulatedPlayer(_) => Enqueued::Queued,
@@ -819,7 +785,6 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
-            anti_xray: None,
         };
         let mut sender = ChunkSender::new();
         sender.enqueue_chunk(position);
@@ -854,7 +819,6 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
-            anti_xray: None,
         };
         let mut sender = ChunkSender::new();
         sender.enqueue_chunk(position);
@@ -879,7 +843,6 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
-            anti_xray: None,
         };
         let mut first = ChunkSender::new();
         let mut second = ChunkSender::new();
@@ -1224,171 +1187,6 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
-            anti_xray: None,
         }
-    }
-}
-
-/// The anti-xray settings the server started with, and the permission that bypasses them.
-#[derive(Debug)]
-pub struct AntiXrayRuntime {
-    pub params: Arc<AntiXrayParams>,
-    pub bypass_permission: String,
-}
-
-static ANTI_XRAY: std::sync::OnceLock<Option<Arc<AntiXrayRuntime>>> =
-    std::sync::OnceLock::new();
-
-/// Records the anti-xray settings at startup. A second call is ignored: the settings are read
-/// once and then shared, so a reload cannot leave half the server on different block lists.
-pub fn set_anti_xray_config(config: &pumpkin_config::AntiXrayConfig) {
-    let runtime = config.enabled.then(|| {
-        Arc::new(AntiXrayRuntime {
-            params: Arc::new(resolve_anti_xray_params(config)),
-            bypass_permission: config.bypass_permission.clone(),
-        })
-    });
-    let _ = ANTI_XRAY.set(runtime);
-}
-
-/// The anti-xray settings recorded at startup, or `None` when the feature is off.
-#[must_use]
-pub fn anti_xray_runtime() -> Option<Arc<AntiXrayRuntime>> {
-    ANTI_XRAY.get().and_then(std::clone::Clone::clone)
-}
-
-/// Resolves the configured anti-xray block names into block states.
-///
-/// A name that does not exist in this version is dropped rather than failing the payload: the
-/// feature must never stop a player from receiving chunks.
-#[must_use]
-pub fn resolve_anti_xray_params(config: &pumpkin_config::AntiXrayConfig) -> AntiXrayParams {
-    let resolve = |names: &[String]| -> Vec<BlockStateId> {
-        names
-            .iter()
-            .filter_map(|name| {
-                pumpkin_data::Block::from_name(name).map(|block| block.default_state.id)
-            })
-            .collect()
-    };
-    AntiXrayParams {
-        hidden: resolve(&config.hidden_blocks),
-        replacements: resolve(&config.replacement_blocks),
-        radius: config.update_radius,
-        max_block_height: config.max_block_height,
-        lava_obscures: config.lava_obscures,
-        lava: pumpkin_data::Block::from_name("minecraft:lava").map(|b| b.default_state.id),
-    }
-}
-
-/// Reads block states for the anti-xray exposure test out of the loaded chunks.
-struct LoadedNeighbours<'a> {
-    chunks: &'a DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
-}
-
-impl NeighbourBlocks for LoadedNeighbours<'_> {
-    fn state_at(&self, block_x: i32, block_y: i32, block_z: i32) -> Option<BlockStateId> {
-        let pos = Vector2::new(block_x >> 4, block_z >> 4);
-        let chunk = self.chunks.get(&pos)?;
-        let min_y = chunk.section.min_y;
-        let relative_y = block_y - min_y;
-        if relative_y < 0 {
-            return None;
-        }
-        let sections = chunk.section.block_sections.read().ok()?;
-        let section = sections.get((relative_y >> 4) as usize)?;
-        Some(section.get(
-            block_x.rem_euclid(16) as usize,
-            (relative_y & 15) as usize,
-            block_z.rem_euclid(16) as usize,
-        ))
-    }
-}
-
-/// A per-chunk seed, so two chunks do not repeat the same replacement pattern.
-fn obfuscation_seed(world_seed: i64, pos: Vector2<i32>) -> u64 {
-    let mixed = (pos.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (pos.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    (world_seed as u64).wrapping_add(mixed)
-}
-
-#[cfg(test)]
-mod anti_xray_payload_tests {
-    use super::*;
-
-    /// A stone block with a diamond ore sealed inside it, at the chunk origin.
-    fn sealed_ore_chunk(position: Vector2<i32>) -> Arc<ChunkData> {
-        use pumpkin_data::Block;
-        let chunk = ChunkData::empty_sync(position.x, position.y);
-        for y in 9..=11 {
-            for x in 0..3 {
-                for z in 0..3 {
-                    chunk.set_block_absolute_y(x, y, z, Block::STONE.default_state.id);
-                }
-            }
-        }
-        chunk.set_block_absolute_y(1, 10, 1, Block::DIAMOND_ORE.default_state.id);
-        chunk
-    }
-
-    fn anti_xray_params() -> Arc<AntiXrayParams> {
-        use pumpkin_data::Block;
-        Arc::new(AntiXrayParams {
-            hidden: vec![Block::DIAMOND_ORE.default_state.id],
-            replacements: vec![Block::STONE.default_state.id],
-            radius: 1,
-            max_block_height: 320,
-            lava_obscures: true,
-            lava: None,
-        })
-    }
-
-    fn anti_xray_batch(
-        position: Vector2<i32>,
-        anti_xray: Option<Arc<AntiXrayParams>>,
-    ) -> PreparedBatch {
-        let chunk = sealed_ore_chunk(position);
-        let loaded: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>> = Arc::default();
-        loaded.insert(position, chunk.clone());
-        PreparedBatch {
-            chunks: vec![PreparedChunk { position, chunk }],
-            epoch_snapshot: 0,
-            target_version: JavaMinecraftVersion::V_1_20_2,
-            loaded_chunks: loaded,
-            biome_zoom_seed: 0,
-            has_skylight: true,
-            anti_xray,
-        }
-    }
-
-    #[test]
-    fn a_sealed_ore_produces_a_second_obfuscated_payload() {
-        let position = Vector2::new(0, 0);
-        let batch = anti_xray_batch(position, Some(anti_xray_params()));
-        let cache: DashMap<Vector2<i32>, EncodedChunk> = DashMap::default();
-        let encoded = ChunkSender::encode_batch_shared(&batch, &cache);
-        assert_eq!(encoded.len(), 1, "the chunk must encode");
-        let obfuscated = encoded[0]
-            .obfuscated
-            .as_ref()
-            .expect("a chunk holding a sealed ore must also carry an obfuscated payload");
-        assert_ne!(
-            obfuscated.as_ref(),
-            encoded[0].payload.as_ref(),
-            "the obfuscated payload must differ from the real one"
-        );
-    }
-
-    #[test]
-    fn anti_xray_off_sends_one_payload() {
-        let position = Vector2::new(0, 0);
-        let batch = anti_xray_batch(position, None);
-        let cache: DashMap<Vector2<i32>, EncodedChunk> = DashMap::default();
-        let encoded = ChunkSender::encode_batch_shared(&batch, &cache);
-        assert_eq!(encoded.len(), 1);
-        assert!(
-            encoded[0].obfuscated.is_none(),
-            "with anti-xray off there is nothing to hide"
-        );
     }
 }
