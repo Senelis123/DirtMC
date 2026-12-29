@@ -819,6 +819,7 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
+            anti_xray: None,
         };
         let mut sender = ChunkSender::new();
         sender.enqueue_chunk(position);
@@ -853,6 +854,7 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
+            anti_xray: None,
         };
         let mut sender = ChunkSender::new();
         sender.enqueue_chunk(position);
@@ -877,6 +879,7 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
+            anti_xray: None,
         };
         let mut first = ChunkSender::new();
         let mut second = ChunkSender::new();
@@ -1221,6 +1224,7 @@ mod tests {
             loaded_chunks: Arc::default(),
             biome_zoom_seed: 0,
             has_skylight: true,
+            anti_xray: None,
         }
     }
 }
