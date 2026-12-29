@@ -642,6 +642,7 @@ impl Cache {
             Chunk::Proto(chunk) if chunk.stage >= stage => return true,
             Chunk::Proto(_) => {}
         }
+        let profile_started = std::time::Instant::now();
         match stage {
             StagedChunkEnum::Empty => panic!("empty stage"),
             StagedChunkEnum::StructureStart => match generator {
@@ -811,6 +812,7 @@ impl Cache {
             }
             StagedChunkEnum::None => {}
         }
+        crate::generation::profile::record(stage, profile_started.elapsed());
         true
     }
 }
