@@ -91,3 +91,36 @@ jobs:
           test -n "${passed:-}" || { echo 'CONFIG_TESTS=no result line in the log' >&2; exit 1; }
           test "$passed" -ge 30 || { echo "CONFIG_TESTS=$passed passed, fewer than the 30 this suite has: the run is not covering it" >&2; exit 1; }
           echo "CONFIG_TESTS=$passed passed"
+
+  artifact:
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    env:
+      RUST_VERSION: '1.101.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - name: Check out the exact commit under test
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init src
+          git -C src remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C src fetch --depth=1 origin "$GITHUB_SHA"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build the server
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cd src
+          cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
+      - name: Upload the built server
+        uses: actions/upload-artifact@v4
+        with:
+          name: dirtmc-server
+          path: src/target/release/pumpkin
+          if-no-files-found: error
