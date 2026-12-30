@@ -866,8 +866,9 @@ impl ChunkSections {
             }
             let replaced_block_state_id =
                 section.set(relative_x, relative_y, relative_z, block_state_id);
-            self.bump_revision();
             if replaced_block_state_id == block_state_id {
+                // Writing the state that is already there changes nothing, so it must not invalidate the
+                // cached packet: the game only re-encodes when the section really changed.
                 return Some(replaced_block_state_id);
             }
             self.bump_revision();
