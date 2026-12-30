@@ -1163,7 +1163,9 @@ impl ChunkData {
         }
 
         if modified {
-            self.section.block_revision.fetch_add(1, Ordering::Release);
+            // Bump both counters: the block revision upstream reads, and the revision our encoded-section
+            // cache stamps on. Bumping only one leaves a stale packet looking fresh for the rest of the tick.
+            self.section.bump_revision();
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
