@@ -1562,23 +1562,9 @@ impl MobEntity {
 
         let world = entity.world.load();
         let pos = entity.pos.load();
-        let players = world.players.load();
-
-        let nearest_dist_sq = players
-            .iter()
-            .filter(|p| p.gamemode.load() != pumpkin_util::GameMode::Spectator)
-            .map(|p| {
-                let pp = p.get_entity().pos.load();
-                let dx = pp.x - pos.x;
-                let dy = pp.y - pos.y;
-                let dz = pp.z - pos.z;
-                dx * dx + dy * dy + dz * dz
-            })
-            .fold(f64::MAX, f64::min);
-
-        if nearest_dist_sq == f64::MAX {
+        let Some(nearest_dist_sq) = world.nearest_player_distance_sq(pos) else {
             return;
-        }
+        };
 
         let no_despawn_distance = f64::from(pumpkin_data::entity::MobCategory::NO_DESPAWN_DISTANCE);
         if nearest_dist_sq < no_despawn_distance * no_despawn_distance {
@@ -1864,10 +1850,8 @@ impl MobEntity {
 
         let mut links = entity_islands::links_of(mob);
         links.extend(goals.links);
-        let moved = entity
-            .bounding_box
-            .load()
-            .expand(horizontal, vertical, horizontal);
+        let bounding_box = entity.bounding_box.load();
+        let moved = bounding_box.expand(horizontal, vertical, horizontal);
         game_event_listener_links(
             &world,
             mob.movement_emission().emits_events(),
@@ -1875,7 +1859,7 @@ impl MobEntity {
             &mut links,
         );
         let mut reach = AuditedReach {
-            bounding_box: entity.bounding_box.load(),
+            bounding_box,
             motion: (horizontal, vertical),
             entities: goals.entities,
             players: goals.players,
@@ -2315,7 +2299,6 @@ pub trait Mob: EntityBase + Send + Sync {
         {
             world.play_sound_event(&sound, self.sound_source(), &entity.pos.load());
         }
-        world.emit_game_event(GameEvent::Equip.name(), entity.pos.load());
     }
 
     fn is_saddled(&self) -> bool {
@@ -2395,7 +2378,6 @@ pub trait Mob: EntityBase + Send + Sync {
 
         let _ = player.damage_held_stack(shears, 1, hand);
         mob_entity.set_item_slot(&slot, ItemStack::EMPTY.clone());
-        world.emit_game_event(GameEvent::Unequip.name(), entity.pos.load());
         world.emit_game_event_with_context(
             GameEvent::Shear.name(),
             entity.pos.load(),
@@ -2923,11 +2905,6 @@ pub trait Mob: EntityBase + Send + Sync {
     /// Number of death-animation ticks during which travel continues.
     fn mob_death_animation_ticks(&self) -> u8 {
         20
-    }
-
-    /// Emits the death vibration before loot, then broadcasts the death status.
-    fn emits_entity_die_game_event(&self) -> bool {
-        false
     }
 
     /// Lets a mob replace the default knockback; true when it applied its own.
