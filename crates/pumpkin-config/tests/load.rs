@@ -81,7 +81,10 @@ interval_secs = 600
     assert_eq!(config.advanced.networking.java.motd, "Family server");
     assert_eq!(config.advanced.networking.java.view_distance.get(), 8);
     assert_eq!(config.advanced.networking.java.max_players, 1000);
-    assert_eq!(config.advanced.networking.java.compression.info.level, 4);
+    // The invalid value falls back to the default, and this fork's default is 1: it measured level 1 as 12.5%
+    // faster ticks for 26% more wire bytes and made it the default for both protocol families. Upstream's
+    // default is 4, so this number is the one place where the two trees legitimately disagree.
+    assert_eq!(config.advanced.networking.java.compression.info.level, 1);
     assert_eq!(
         config.advanced.networking.java.compression.info.threshold,
         512
