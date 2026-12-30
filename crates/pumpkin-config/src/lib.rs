@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
 use tracing::{debug, warn};
 
+/// Anti-x-ray obfuscation configuration options.
+pub mod anti_xray;
+
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.
@@ -30,6 +33,7 @@ pub mod recipe;
 /// Resource pack configuration options.
 pub mod resource_pack;
 
+pub use anti_xray::AntiXrayConfig;
 pub use chat::{AntiSpamConfig, ChatConfig};
 pub use commands::{CommandOverride, CommandsConfig};
 pub use networking::auth::AuthenticationConfig;
@@ -102,6 +106,9 @@ pub struct PumpkinConfig {
     /// makes them eligible for migration. A file already at [`CONFIG_VERSION`] is never rewritten.
     #[serde(default)]
     pub config_version: u32,
+    /// Anti-x-ray obfuscation of hidden blocks in chunk packets.
+    #[serde(default)]
+    pub anti_xray: AntiXrayConfig,
 }
 
 impl Default for PumpkinConfig {
@@ -111,6 +118,7 @@ impl Default for PumpkinConfig {
             advanced: AdvancedConfiguration::default(),
             telemetry: TelemetryConfig::default(),
             config_version: CONFIG_VERSION,
+            anti_xray: AntiXrayConfig::default(),
         }
     }
 }
@@ -167,12 +175,16 @@ impl<'de> FromToml<'de> for PumpkinConfig {
         let config_version: u32 = item
             .table_helper(ctx)?
             .optional("config_version")
+        let anti_xray = item
+            .table_helper(ctx)?
+            .optional("anti_xray")
             .unwrap_or_default();
         Ok(Self {
             basic,
             advanced,
             telemetry,
             config_version,
+            anti_xray,
         })
     }
 }
@@ -193,6 +205,7 @@ impl LoadConfiguration for PumpkinConfig {
         self.basic.validate();
         self.advanced.validate();
         self.telemetry.validate();
+        self.anti_xray.validate();
 
         let Some(min_vd) = NonZero::new(2) else {
             return;

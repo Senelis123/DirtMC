@@ -1,0 +1,1704 @@
+name: DirtMC frozen fixture comparison
+
+on:
+  push:
+    branches: [dirtmc-frozen-compare]
+    paths:
+      - '.github/workflows/deepslate-verify.yml'
+      - 'prepare_frozen_runtime.py'
+      - 'make_world_fixture.py'
+      - 'benchmark_sustained.py'
+      - 'benchmark_swarm.py'
+      - 'instrument_swarm.py'
+      - 'summarize_client_load.py'
+      - 'perlin_vertical_replay.rs'
+      - 'parity-only.patch'
+      - 'perlin-only.patch'
+      - 'integration-lab.patch'
+      - 'integration-lab-source.sha256'
+      - 'split-parity-source.sha256'
+      - 'split-perlin-source.sha256'
+      - 'ab-trigger.txt'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dirtmc-frozen-compare
+  cancel-in-progress: false
+
+jobs:
+  frozen-comparison:
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && !contains(github.event.head_commit.message, '[ab]') && !contains(github.event.head_commit.message, '[profile]') && !contains(github.event.head_commit.message, '[wip]') && !contains(github.event.head_commit.message, '[r7ab]') && !contains(github.event.head_commit.message, '[ccal]') && !contains(github.event.head_commit.message, '[lvl]') && !contains(github.event.head_commit.message, '[gen]') && !contains(github.event.head_commit.message, '[pregen]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      PARITY_MANIFEST_SHA256: 7fcc202e6d986a19fb4513ecebc11c071087eec9a80d460b78227ce5b7579740
+      PERLIN_MANIFEST_SHA256: 55cc9571d5576881ceb88a1253e994a167662c4502e2b347a3125fbe9f42ec2d
+      INTEGRATED_MANIFEST_SHA256: a3c47e4ec6c723b647e05869596db203e1a0f5789fe34e07f4f75ebf1816553b
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - name: Fetch exact test payload and prepare four independent upstream trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          cores = set()
+          for cpu in os.sched_getaffinity(0):
+              top = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
+              cores.add(tuple((top/name).read_text().strip() for name in ('physical_package_id', 'core_id')))
+          if len(cores) < 2:
+              raise SystemExit('Two distinct guest-reported cores are required')
+          ctl = Path('/sys/fs/cgroup/cpu.max')
+          if ctl.is_file():
+              quota, period = ctl.read_text().split()
+              if quota != 'max' and int(quota) < 2 * int(period):
+                  raise SystemExit('Reported CPU quota restricts the runner below two logical CPUs')
+          PY
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA" "$BENCHMARK_BASE"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          # The series pins one named Pumpkin and Calcite release and checks here, at the
+          # front of the job, that they are still the latest. The grids then run to
+          # completion on those pins even if a newer release appears mid-run; the pinned
+          # versions are printed and any newer release is noted with the results. A moved
+          # baseline now costs seconds instead of a full build.
+          python3 harness/prepare_frozen_runtime.py --check-only
+          git -C harness diff --exit-code "$BENCHMARK_BASE" "$GITHUB_SHA" -- benchmark_replay.py crates tools Cargo.lock Cargo.toml
+          sha256sum harness/prepare_frozen_runtime.py harness/make_world_fixture.py \
+            harness/benchmark_sustained.py harness/benchmark_swarm.py harness/instrument_swarm.py \
+            harness/summarize_client_load.py harness/perlin_vertical_replay.rs \
+            harness/parity-only.patch harness/perlin-only.patch harness/integration-lab.patch \
+            harness/integration-lab-source.sha256 harness/split-parity-source.sha256 harness/split-perlin-source.sha256
+          upstream=https://github.com/Pumpkin-MC/Pumpkin.git
+          current=$(git ls-remote "$upstream" refs/heads/master | cut -f1)
+          # The series is pinned. The four trees below are built from UPSTREAM_BASE and nothing
+          # else, so a newer upstream master cannot change what is measured; it is recorded here
+          # and printed with the results, and the next series starts from it. Stopping the run
+          # would only lose the measurement without changing the source that gets built.
+          printf 'UPSTREAM_MASTER_AT_RUN=%s\n' "$current" | tee -a "$GITHUB_ENV"
+          if [ "$current" = "$UPSTREAM_BASE" ]; then
+            echo 'UPSTREAM_MOVED=no' | tee -a "$GITHUB_ENV"
+          else
+            echo 'UPSTREAM_MOVED=yes' | tee -a "$GITHUB_ENV"
+            printf 'Upstream master has moved to %s; this series stays pinned at %s and the move is recorded with the results.\n' "$current" "$UPSTREAM_BASE"
+          fi
+          for tree in base parity perlin integrated; do
+            git init "$tree"
+            git -C "$tree" remote add origin "$upstream"
+            git -C "$tree" fetch --depth=1 origin "$UPSTREAM_BASE"
+            git -C "$tree" checkout --detach FETCH_HEAD
+            test "$(git -C "$tree" rev-parse HEAD)" = "$UPSTREAM_BASE"
+            git -C "$tree" submodule update --init --recursive --depth=1
+          done
+          # The patch files were cut against the previous pinned base. One upstream commit
+          # (eae1b0fc) added two imports to use_item_on.rs, so the import hunk no longer finds its
+          # context. Every other hunk still applies. The two missing lines are inserted here, the
+          # rejected hunk is checked to be exactly those two lines, and the resulting tree is then
+          # verified against the recorded source manifest below.
+          apply_patch() {
+            tree="$1"; patch="$2"
+            if git -C "$tree" apply "$patch" 2>/dev/null; then
+              echo "PATCH_APPLIED=$tree clean"
+              return 0
+            fi
+            git -C "$tree" apply --reject "$patch" || true
+            python3 - "$tree/crates/pumpkin-core/src/net/java/play/use_item_on.rs" \
+                      "$tree/crates/pumpkin-core/src/net/java/play/use_item_on.rs.rej" <<'PYFIX'
+          import sys
+          from pathlib import Path
+          src, rej = Path(sys.argv[1]), Path(sys.argv[2])
+          if not rej.is_file():
+              raise SystemExit('the patch did not apply and left no rejected hunk')
+          added = [l[1:] for l in rej.read_text().splitlines()
+                   if l.startswith('+') and not l.startswith('+++')]
+          expected = ['use pumpkin_data::data_component::DataComponent;',
+                      'use pumpkin_data::data_component_impl::BlockTransformerImpl;']
+          if added != expected:
+              raise SystemExit('rejected hunk is not the known import hunk: %r' % (added,))
+          anchor = 'use pumpkin_data::block_properties::BlockProperties;\n'
+          body = src.read_text()
+          if body.count(anchor) != 1:
+              raise SystemExit('import anchor is not unique in use_item_on.rs')
+          src.write_text(body.replace(anchor, anchor + ''.join(l + '\n' for l in expected), 1))
+          rej.unlink()
+          print('PATCH_FIXUP=inserted the two imports that eae1b0fc moved context for')
+          PYFIX
+          }
+          apply_patch parity "$GITHUB_WORKSPACE/harness/parity-only.patch"
+          apply_patch perlin "$GITHUB_WORKSPACE/harness/perlin-only.patch"
+          apply_patch integrated "$GITHUB_WORKSPACE/harness/integration-lab.patch"
+          git -C base diff --exit-code
+          for pair in "parity split-parity-source.sha256 $PARITY_MANIFEST_SHA256" "perlin split-perlin-source.sha256 $PERLIN_MANIFEST_SHA256" "integrated integration-lab-source.sha256 $INTEGRATED_MANIFEST_SHA256"; do
+            set -- $pair
+            git -C "$1" diff --check
+            cut -d ' ' -f 3- "harness/$2" | LC_ALL=C sort > "$RUNNER_TEMP/expected-$1"
+            git -C "$1" diff --name-only | LC_ALL=C sort > "$RUNNER_TEMP/actual-$1"
+            diff -u "$RUNNER_TEMP/expected-$1" "$RUNNER_TEMP/actual-$1"
+            (cd "$1" && xargs -a "$RUNNER_TEMP/actual-$1" sha256sum) > "$RUNNER_TEMP/manifest-$1"
+            test "$(sha256sum < "$RUNNER_TEMP/manifest-$1" | cut -d ' ' -f1)" = "$3"
+            echo "SOURCE_MANIFEST=$1 verified"
+            cmp base/Cargo.lock "$1/Cargo.lock"
+          done
+      - name: Compare Perlin replay outputs and the replay kernel binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          for tree in base parity perlin integrated; do
+            example="$tree/crates/pumpkin-util/examples/perlin_vertical_replay.rs"
+            mkdir -p "$(dirname "$example")"
+            cp harness/perlin_vertical_replay.rs "$example"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-perlin-replay-$tree"
+            test ! -e "$CARGO_TARGET_DIR"
+            (cd "$tree" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin-util --example perlin_vertical_replay)
+            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perlin_vertical_replay" "$RUNNER_TEMP/replay-$tree"
+            "$RUNNER_TEMP/replay-$tree" replay > "$RUNNER_TEMP/perlin-$tree.bin"
+            rm -- "$example"
+            (cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
+          done
+          sha256sum "$RUNNER_TEMP"/replay-base "$RUNNER_TEMP"/replay-parity "$RUNNER_TEMP"/replay-perlin "$RUNNER_TEMP"/replay-integrated
+          sha256sum "$RUNNER_TEMP"/perlin-base.bin "$RUNNER_TEMP"/perlin-parity.bin "$RUNNER_TEMP"/perlin-perlin.bin "$RUNNER_TEMP"/perlin-integrated.bin
+          test "$(wc -c < "$RUNNER_TEMP/perlin-base.bin")" = 6759680
+          # The Y-only Perlin change is output preserving by design: every variant must
+          # reproduce the same f32 bits. What differs is the linked kernel, visible here
+          # only in these replay *example* binaries, which link pumpkin-util alone.
+          for tree in parity perlin integrated; do
+            cmp "$RUNNER_TEMP/perlin-base.bin" "$RUNNER_TEMP/perlin-$tree.bin"
+          done
+          cmp "$RUNNER_TEMP/replay-base" "$RUNNER_TEMP/replay-parity"
+          cmp "$RUNNER_TEMP/replay-perlin" "$RUNNER_TEMP/replay-integrated"
+          if cmp -s "$RUNNER_TEMP/replay-base" "$RUNNER_TEMP/replay-perlin"; then
+            echo 'The Perlin tree linked the same kernel as base; the subset is not doing what it claims.' >&2; exit 1
+          fi
+          echo 'PERLIN_REPLAY=four identical f32 outputs; replay-example binaries: parity==base, perlin==integrated, perlin!=base (production binaries are compared separately)'
+      - name: Restore the four release executables if this exact source was built before
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          # The cache key covers what actually decides the binary: the patch files, the source
+          # manifests, both base commits, the toolchain and the flags. It deliberately does NOT hash
+          # this workflow file, so editing the measurement logic reuses the built binaries instead of
+          # forcing another 1h42m build. Bump the leading recipe version when the build step itself
+          # changes (compiler flags, cargo invocation, package set).
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+      - name: Independently build four release executables with identical options
+        if: steps.binary-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +"$RUST_VERSION" -vV
+          for tree in base parity perlin integrated; do
+            src_root="$GITHUB_WORKSPACE/$tree"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-target-$tree"
+            test ! -e "$CARGO_TARGET_DIR"
+            messages="$RUNNER_TEMP/cargo-$tree.jsonl"
+            if ! (cd "$src_root" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin \
+              --message-format=json-render-diagnostics) > "$messages"; then
+              jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$messages" | tail -100
+              exit 1
+            fi
+            exe=$(jq -ers --arg manifest "$src_root/crates/pumpkin/Cargo.toml" '
+              map(select(.reason=="compiler-artifact" and .manifest_path==$manifest
+                and .target.name=="pumpkin" and (.target.kind|index("bin"))
+                and .executable!=null and .fresh==false))
+              | if length==1 then .[0].executable else error("Expected one freshly linked executable") end
+            ' "$messages")
+            test "$exe" = "$CARGO_TARGET_DIR/release/pumpkin"
+            install -m 0755 "$exe" "$RUNNER_TEMP/pumpkin-$tree"
+            (cd "$src_root" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR")
+          done
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated
+          test "$(sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated | awk '{print $1}' | sort -u | wc -l)" = 4
+      - name: Verify the four executables are present and distinct
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in base parity perlin integrated; do
+            test -x "$RUNNER_TEMP/pumpkin-$tree"
+          done
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated
+          test "$(sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated | awk '{print $1}' | sort -u | wc -l)" = 4
+          echo "RELEASE_BINARIES_FROM_CACHE=${{ steps.binary-cache.outputs.cache-hit == 'true' }}"
+      - name: Save the four release executables for the next run
+        if: always() && steps.binary-cache.outputs.cache-hit != 'true' && steps.binary-cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: ${{ steps.binary-cache.outputs.cache-primary-key }}
+      - name: Check the full inventory and isolated lifecycle diagnostics on all four builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in base parity perlin integrated; do
+            ret=0
+            ( cd "$GITHUB_WORKSPACE/$tree" && timeout 600s "$RUNNER_TEMP/pumpkin-$tree" --tests \
+              --universe "$RUNNER_TEMP/gametest-$tree" --report "$RUNNER_TEMP/gametest-$tree.xml" \
+              --packs assets/tests/worldgen-datapacks ) || ret=$?
+            printf '%s\n' "$ret" > "$RUNNER_TEMP/full-exit-$tree.txt"
+            printf 'FULL_WORLD_EXIT=%s:%s\n' "$tree" "$ret"
+            ret=0
+            ( cd "$GITHUB_WORKSPACE/$tree" && timeout 180s "$RUNNER_TEMP/pumpkin-$tree" --tests pumpkin:simulated_player_lifecycle \
+              --repeatCount 20 --universe "$RUNNER_TEMP/lifecycle-$tree" --report "$RUNNER_TEMP/lifecycle-$tree.xml" \
+              --packs assets/tests/worldgen-datapacks > "$RUNNER_TEMP/lifecycle-$tree.log" 2>&1 ) || ret=$?
+            printf '%s\n' "$ret" > "$RUNNER_TEMP/lifecycle-exit-$tree.txt"
+            printf 'LIFECYCLE_DIAGNOSTIC_EXIT=%s:%s\n' "$tree" "$ret"
+            sed -E 's/\x1b\[[0-9;]*[mK]//g' "$RUNNER_TEMP/lifecycle-$tree.log" | grep -E 'simulated_player_lifecycle|GameTests complete' || true
+          done
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          from xml.etree import ElementTree as xml
+          from collections import Counter
+          root = Path(os.environ['RUNNER_TEMP'])
+          trees = ('base', 'parity', 'perlin', 'integrated')
+          cases, errors = {}, []
+          for tree in trees:
+              exit_code = (root / f'full-exit-{tree}.txt').read_text().strip()
+              try:
+                  suite = xml.parse(root / f'gametest-{tree}.xml').getroot()
+                  tests = suite.findall('testcase')
+                  cases[tree] = {(c.attrib['name'], c.attrib['required']) for c in tests}
+                  failures = [c.attrib['name'] for c in tests if c.find('failure') is not None or c.find('error') is not None]
+                  print(f"WORLD_INVENTORY={tree}: {len(cases[tree])} unique, {len(tests)} reported, {suite.attrib['failures']} failures, exit {exit_code}; cases {failures}")
+                  if (len(cases[tree]) != 341 or len(tests) != len(cases[tree]) or len(tests) != int(suite.attrib['tests'])
+                          or suite.attrib['failures'] != '0' or failures or exit_code != '0'):
+                      errors.append(f'{tree}: full world gate failed')
+              except (OSError, ValueError, KeyError, xml.ParseError) as exc:
+                  errors.append(f'{tree}: unreadable full report: {exc}')
+              diagnostic = re.sub(r'\x1b\[[0-9;]*[mK]', '', (root / f'lifecycle-{tree}.log').read_text())
+              counts = Counter(re.findall(r'pumpkin:simulated_player_lifecycle (passed|failed)!', diagnostic))
+              diagnostic_exit = (root / f'lifecycle-exit-{tree}.txt').read_text().strip()
+              print(f'LIFECYCLE_DIAGNOSTIC={tree}: {counts["passed"]} passed, {counts["failed"]} failed, exit {diagnostic_exit}')
+              if (diagnostic_exit != '0' or counts != {'passed':20}
+                      or 'GameTests complete runs=20 required_failures=0 optional_failures=0' not in diagnostic):
+                  errors.append(f'{tree}: isolated lifecycle gate failed')
+          reference = cases.get('base')
+          for tree in trees[1:]:
+              if cases.get(tree) != reference:
+                  errors.append(f'{tree}: full world inventory differs from base')
+          if errors:
+              raise SystemExit('; '.join(errors))
+          PY
+      - name: Verify the seven parity fixes are present and exercised in the parity and integrated builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests="farmland_conversions_lift_only_overlapping_entities farmland_tools_follow_vanilla_offhand_priority tripwire_recheck_uses_current_shape tripwire_shears_wear tripwire_shears_disarm_precedes_removal shulker_same_tick_events_from_first_and_last_viewers cushion_get_up_only_on_live_audible_dismount armor_stand_fire_tags_use_vanilla_ignition_damage_and_threshold periodic_painting_wall_support_matches_vanilla use_removes_only_moving_piston_without_block_entity"
+          for tree in parity integrated; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/dirtmc-parity-tests-$tree"
+            test ! -e "$CARGO_TARGET_DIR"
+            ( cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib --no-run )
+            for name in $tests; do
+              log="$RUNNER_TEMP/parity-$tree-$name.log"
+              ( cd "$tree" && cargo +"$RUST_VERSION" test --locked -p pumpkin-core --lib "$name" -- --test-threads=1 ) | tee "$log"
+              grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
+              grep -E "^test .*${name} \.\.\. ok$" "$log"
+              printf 'PARITY_CASE=%s:%s:ok\n' "$tree" "$name"
+            done
+            ( cd "$tree" && cargo +"$RUST_VERSION" clean --target-dir "$CARGO_TARGET_DIR" )
+          done
+          echo 'PARITY_TESTS=10 named behaviours passed individually in both the parity-only and the integrated tree'
+      - name: Prepare pinned clients and generate the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srm
+          lscpu -e=CPU,CORE,SOCKET,ONLINE
+          if test -r /sys/fs/cgroup/cpu.max; then cat /sys/fs/cgroup/cpu.max; fi
+          out="$RUNNER_TEMP/frozen"
+          mkdir "$out"
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-parity "$RUNNER_TEMP"/pumpkin-perlin "$RUNNER_TEMP"/pumpkin-integrated "$out/assets/swarm"
+          cat "$out/assets/split-builds.json" "$out/assets/comparison-builds.json"
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          fingerprint = hashlib.sha256()
+          files = 0
+          for f in sorted(fixture.rglob('*')):
+              if f.is_file() and f.name != 'session.lock':
+                  fingerprint.update(str(f.relative_to(fixture)).encode() + b'\0')
+                  fingerprint.update(f.read_bytes())
+                  fingerprint.update(b'\0')
+                  files += 1
+          # Calcite writes its overworld under world/dimensions/minecraft/overworld/region,
+          # Pumpkin writes world/region. Count either layout and require real chunk data.
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          if len(overworld) < 4 or files < 10:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} overworld regions of {len(regions)}, {files} files')
+          chunk_entries = 0
+          for r in overworld:
+              head = r.read_bytes()[:4096]
+              chunk_entries += sum(1 for i in range(1024) if head[i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if chunk_entries < 1024:
+              raise SystemExit(f'fixture has only {chunk_entries} chunk entries in {len(overworld)} overworld regions')
+          print('FROZEN_FIXTURE_SHA256=' + fingerprint.hexdigest())
+          print(f'FROZEN_FIXTURE_REGIONS={len(overworld)} FROZEN_FIXTURE_CHUNKS={chunk_entries} FROZEN_FIXTURE_FILES={files}')
+          print('FROZEN_FIXTURE_NOTE=generated once in this job and used unchanged by both grids below')
+          PY
+      - name: Fix the load and prove it discriminates, with the unmodified base
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          # Fixed load, chosen from a short sweep rather than a search per run. The previous series
+          # fixed 100 clients because the client swarm carried it, but on this base 100 clients put the
+          # unmodified server at 99.6% of one core, 57.3 ms ticks and a 19.2% run-to-run spread, which is
+          # saturation, not a measurement. The sweep keeps the load fixed once chosen and picks the
+          # highest load that is both near the tick budget and stable, so the grids compare builds with
+          # real headroom instead of under saturation.
+          # 100 clients is measured first as a reference for the previous series' number, never
+          # chosen: it is the load that turned out to be saturated on this base.
+          CANDIDATES="100 90 85 80"
+          BUDGET_MS=50.0
+          # The load only has to be heavy enough that per-tick cost differences between builds are
+          # visible, and light enough that the base is not saturated. The measured curve on this base
+          # is steep between 80 and 100 clients (31 ms at 80, 44 ms at 100), so the band is 25 ms to
+          # 57.5 ms - below the tick budget with real headroom - rather than hugging 50 ms.
+          MIN_MS=25.0
+          MAX_MS=57.5
+          STABLE=0.05
+          MAX_CPU=90.0
+          CHOSEN=""
+          for bots in $CANDIDATES; do
+            echo "CALIBRATION_CANDIDATE=$bots"
+            python3 benchmark_sustained.py "$out/assets/calibration-builds.json" "$out/assets/swarm" "$out/cal-$bots" \
+              --fixture "$out/fixture" --bots "$bots" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 3 \
+              --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence || {
+                echo "CALIBRATION_LOAD=$bots unusable: the run itself failed"
+                continue
+              }
+            status=0
+            python3 - "$out/cal-$bots/results.json" "$bots" "$MIN_MS" "$MAX_MS" "$STABLE" "$MAX_CPU" <<'PYCAL' || status=$?
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = json.loads(Path(sys.argv[1]).read_text())
+          load = int(sys.argv[2])
+          min_ms, max_ms = float(sys.argv[3]), float(sys.argv[4])
+          stable, max_cpu = float(sys.argv[5]), float(sys.argv[6])
+          group = [r for r in rows if r['bots'] == load]
+          if len(group) < 3 or not all(r.get('valid') for r in group):
+              for row in group:
+                  print(f'INVALID={load}:{row.get("reason", "")} settled={row.get("window_settled")} '
+                        f'client_valid={(row.get("client_fixed_window") or {}).get("valid")}')
+              print(f'CALIBRATION_LOAD={load} rejected: invalid rows')
+              raise SystemExit(1)
+          mspt = [r['fixed_window']['rolling_mspt_median'] for r in group]
+          tps = [r['fixed_window']['game_tps'] for r in group]
+          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in group]
+          mspt_med = median(mspt)
+          spread = (max(mspt) - min(mspt)) / mspt_med
+          cpu_per_tick = median([(c / 100.0) / t for c, t in zip(cpu, tps)])
+          print(f'CALIBRATION={load}: base mspt median {mspt_med:.2f} ms (spread {spread*100:.1f}%), '
+                f'tps median {median(tps):.3f}, server cpu median {median(cpu):.2f}% of one core, '
+                f'cpu per tick {cpu_per_tick:.6f} s')
+          ok = True
+          if not (min_ms <= mspt_med <= max_ms):
+              print(f'CALIBRATION_LOAD={load} rejected: mspt {mspt_med:.2f} ms is outside '
+                    f'{min_ms:.1f}-{max_ms:.1f} ms')
+              ok = False
+          if spread > stable:
+              print(f'CALIBRATION_LOAD={load} rejected: mspt spread {spread*100:.1f}% exceeds {stable*100:.0f}%')
+              ok = False
+          if median(cpu) > max_cpu:
+              print(f'CALIBRATION_LOAD={load} rejected: the base already uses {median(cpu):.2f}% of one core, '
+                    f'above the {max_cpu:.0f}% ceiling for a measurable load')
+              ok = False
+          Path(sys.argv[1]).with_name('summary.json').write_text(json.dumps({
+              'bots': load,
+              'mspt_median': round(mspt_med, 2),
+              'mspt_spread': round(spread, 4),
+              'tps_median': round(median(tps), 3),
+              'server_cpu_pct_one_core': round(median(cpu), 2),
+              'cpu_seconds_per_tick': round(cpu_per_tick, 6),
+              'usable': ok,
+          }) + '\n')
+          print(f'CALIBRATION_USABLE={load}:{ok}')
+          raise SystemExit(0 if ok else 1)
+          PYCAL
+            if [ "$bots" = "100" ]; then
+              echo "CALIBRATION_REFERENCE=100 measured for the record, never chosen"
+              continue
+            fi
+            if [ "$status" = "0" ]; then
+              CHOSEN="$bots"
+              break
+            fi
+          done
+          if [ -z "$CHOSEN" ]; then
+            # Nothing passed every requirement. Rather than burn another full cycle, take the candidate
+            # with the smallest measured spread that is still below the cpu ceiling, print it as a
+            # compromise with its numbers, and record it in criteria so the grids' tie band comes from a
+            # spread that was actually measured.
+            CHOSEN=$(python3 - "$out" <<'PYFALLBACK'
+          import json, sys
+          from pathlib import Path
+          best = None
+          for path in sorted(Path(sys.argv[1]).glob('cal-*/summary.json')):
+              entry = json.loads(path.read_text())
+              if entry['bots'] == 100 or entry['server_cpu_pct_one_core'] > 90.0:
+                  continue
+              if best is None or entry['mspt_spread'] < best['mspt_spread']:
+                  best = entry
+          if best is None:
+              raise SystemExit(0)
+          print(best['bots'])
+          PYFALLBACK
+          )
+            if [ -z "$CHOSEN" ]; then
+              printf 'no candidate load is measurable: every candidate is either saturated or invalid\n' >&2
+              exit 1
+            fi
+            echo "CALIBRATION_FALLBACK=$CHOSEN chosen as a compromise, every candidate missed at least one requirement"
+          fi
+          echo "CHOSEN_LOAD=$CHOSEN"
+          python3 - "$out/cal-$CHOSEN/results.json" "$out/load.txt" "$CHOSEN" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = json.loads(Path(sys.argv[1]).read_text())
+          load = int(sys.argv[3])
+          group = [r for r in rows if r['bots'] == load]
+          mspt = [r['fixed_window']['rolling_mspt_median'] for r in group]
+          tps = [r['fixed_window']['game_tps'] for r in group]
+          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in group]
+          mspt_med = median(mspt)
+          spread = (max(mspt) - min(mspt)) / mspt_med
+          cpu_per_tick = median([(c / 100.0) / t for c, t in zip(cpu, tps)])
+          sweep = {}
+          for path in sorted(Path(sys.argv[1]).parent.parent.glob('cal-*/summary.json')):
+              entry = json.loads(path.read_text())
+              sweep[str(entry['bots'])] = entry
+          # Rule, written before any grid runs and recorded beside the results.
+          # Why the ranking metric changed: the previous rule ranked on game TPS and required the
+          # unmodified base to fall below 20 TPS. TPS is quantized at 20, so a genuinely faster build
+          # shows nothing there, and the base at 100 clients sat at 19.9 TPS with 46 ms ticks - near the
+          # budget but never below the old threshold, which blocked a measurement 8% from the ceiling.
+          # The grids therefore rank on median rolling MSPT and on server CPU-seconds per game tick at
+          # the fixed load, still report game TPS, and call any difference inside the tie band a tie.
+          tie_band = max(2 * spread, 0.02)
+          criteria = {
+              'bots': load,
+              'rate': 16,
+              'warmup_s': 45,
+              'steady_s': 40,
+              'spacing_s': 5,
+              'repeat': 4,
+              'repeat_reason': 'the Williams balanced order the grids use requires exactly four builds and four repeats',
+              'ranking_metric': 'median rolling mspt, then server cpu-seconds per game tick',
+              'secondary_metric': 'median game tps, quantized at 20, reported not ranked',
+              'tie_band_relative': round(tie_band, 4),
+              'tie_rule': 'differences inside the tie band are reported as a tie, not as a win',
+              'load_band_requirement': 'base median mspt between 25 ms and 57.5 ms: heavy enough to separate builds, below the tick budget',
+              'stability_requirement': 'base mspt run-to-run spread under 5%',
+              'saturation_requirement': 'base median server cpu below 90% of one core',
+              'load_sweep': '100 clients measured as a reference only, then 90, 85 and 80; the highest candidate inside the mspt band, stable and not saturated is used, with the lowest-spread candidate below the cpu ceiling as a documented fallback',
+              'why_the_metric_changed': 'TPS is quantized at 20, so a faster build shows nothing there; the base at 100 clients held 19.9 TPS with 46 ms ticks, and the old TPS rule rejected a load that was 8% from the tick budget',
+              'load_sweep_results': sweep,
+              'why_the_load_changed': 'at 100 clients this base used 99.6% of one core with 57.3 ms ticks and a 19.2% run-to-run spread; a saturated server is not a stable place to rank builds',
+              'base_calibration': {
+                  'mspt_median': round(mspt_med, 2),
+                  'mspt_spread': round(spread, 4),
+                  'tps_median': round(median(tps), 3),
+                  'server_cpu_pct_one_core': round(median(cpu), 2),
+                  'cpu_seconds_per_tick': round(cpu_per_tick, 6),
+              },
+          }
+          Path(sys.argv[2]).write_text(str(load) + '\n')
+          Path(sys.argv[2]).with_name('criteria.json').write_text(json.dumps(criteria, indent=2) + '\n')
+          print('CALIBRATION_CRITERIA=' + json.dumps(criteria))
+          PY
+      - name: Split grid at the calibrated load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          load=$(cat "$out/load.txt")
+          test -n "$load"
+          # Four builds and four repeats is what the Williams balanced order requires; with --repeat 5
+          # the harness rejects the call outright, which is what killed the first grid attempt in run
+          # 52158345685 after calibration had already chosen its load.
+          python3 benchmark_sustained.py "$out/assets/split-builds.json" "$out/assets/swarm" "$out/split" \
+            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
+            --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
+      - name: Comparison grid at the same load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          load=$(cat "$out/load.txt")
+          test -n "$load"
+          python3 benchmark_sustained.py "$out/assets/comparison-builds.json" "$out/assets/swarm" "$out/comparison" \
+            --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 4 \
+            --recovery-seconds 5 15 --balanced --distinct-cores --discard-worlds --full-evidence
+      - name: Summarise both grids against the recorded rule
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/frozen"
+          echo "PINNED_BASE=$UPSTREAM_BASE UPSTREAM_MOVED=${UPSTREAM_MOVED:-unknown} UPSTREAM_MASTER_AT_RUN=${UPSTREAM_MASTER_AT_RUN:-unknown}"
+          python3 - "$out" <<'PY' || true
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          root = Path(sys.argv[1])
+          criteria_path = (root / 'load.txt').with_name('criteria.json')
+          if not criteria_path.is_file():
+              print('GRID_SUMMARY=no criteria file, nothing to rank against')
+              raise SystemExit(0)
+          criteria = json.loads(criteria_path.read_text())
+          band = criteria['tie_band_relative']
+          for name in ('split', 'comparison'):
+              path = root / name / 'results.json'
+              if not path.is_file():
+                  print(f'GRID_MISSING={name}')
+                  continue
+              rows = [r for r in json.loads(path.read_text()) if r.get('valid')]
+              groups = {}
+              for row in rows:
+                  groups.setdefault(row['label'], []).append(row)
+              print(f'GRID={name} load={criteria["bots"]} repeats={criteria["repeat"]} tie_band={band*100:.1f}%')
+              table = []
+              for label, rs in groups.items():
+                  mspt = median(r['fixed_window']['rolling_mspt_median'] for r in rs)
+                  tps = median(r['fixed_window']['game_tps'] for r in rs)
+                  cpu = median(r['fixed_window']['server_cpu_pct_one_core'] for r in rs)
+                  spread = (max(r['fixed_window']['rolling_mspt_median'] for r in rs)
+                            - min(r['fixed_window']['rolling_mspt_median'] for r in rs)) / mspt
+                  table.append((mspt, label, tps, cpu, spread, len(rs)))
+              table.sort()
+              best = table[0][0]
+              for mspt, label, tps, cpu, spread, n in table:
+                  rel = (mspt - best) / best
+                  verdict = 'tie' if rel <= band else f'{rel*100:+.1f}% slower'
+                  print(f'RESULT {name} {label}: mspt {mspt:.2f} ms (spread {spread*100:.1f}%, n={n}) '
+                        f'cpu_per_tick {(cpu/100)/tps:.6f} s tps {tps:.3f} -> {verdict}')
+          PY
+      - name: Record the pinned baselines and any newer release
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 - <<'PY' || true
+          import json
+          import urllib.request
+          import sys
+          sys.path.insert(0, 'harness')
+          import prepare_frozen_runtime as pins
+          print('PINNED_PUMPKIN=' + pins.PUMPKIN_RELEASE)
+          print('PINNED_CALCITE=' + pins.CALCITE_RELEASE + ' ' + pins.CALCITE_COMMIT)
+          for repo, pinned in (('Pumpkin-MC/Pumpkin', pins.PUMPKIN_RELEASE),
+                               ('ellipog/calcite', pins.CALCITE_RELEASE)):
+              try:
+                  url = f'https://api.github.com/repos/{repo}/releases/latest'
+                  with urllib.request.urlopen(url, timeout=15) as response:
+                      latest = json.load(response)['tag_name']
+              except Exception as exc:
+                  print(f'BASELINE_DRIFT_UNKNOWN={repo}: {exc}')
+                  continue
+              note = 'same' if latest == pinned else 'newer release appeared after the pin; the grids ran on the pinned release'
+              print(f'BASELINE_DRIFT={repo}: pinned {pinned}, latest {latest}, {note}')
+          PY
+      # No releases, deploys, artifact publication, secrets or write permissions.
+  base-ab:
+    # Started by a commit message containing [ab]; this workflow is the only one this repository
+    # allows to run on push, so the A/B rides in it rather than in a workflow of its own.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[ab]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      OLD_BASE: 7e06dabc26eec3233cf2480e1c54fbecb8078135
+      NEW_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '85'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Build both upstream bases with identical options
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          upstream=https://github.com/Pumpkin-MC/Pumpkin.git
+          for pair in "old $OLD_BASE" "new $NEW_BASE"; do
+            set -- $pair
+            name=$1; base=$2
+            git init "$name"
+            git -C "$name" remote add origin "$upstream"
+            git -C "$name" fetch --depth=1 origin "$base"
+            git -C "$name" checkout --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$base"
+            git -C "$name" submodule update --init --recursive --depth=1
+            (cd "$name" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin)
+            install -m 0755 "$name/target/release/pumpkin" "$RUNNER_TEMP/pumpkin-$name"
+          done
+          sha256sum "$RUNNER_TEMP/pumpkin-old" "$RUNNER_TEMP/pumpkin-new"
+          if cmp -s "$RUNNER_TEMP/pumpkin-old" "$RUNNER_TEMP/pumpkin-new"; then
+            echo 'the two bases produced identical binaries; nothing to compare' >&2
+            exit 1
+          fi
+
+      - name: Prepare the pinned clients, Calcite and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ab"
+          mkdir "$out"
+          # prepare_frozen_runtime.py insists on four distinct variant binaries; the two extra paths are
+          # copies used only to satisfy that, and the A/B below measures old-base and new-base alone.
+          cp "$RUNNER_TEMP/pumpkin-old" "$RUNNER_TEMP/pumpkin-old-copy"
+          cp "$RUNNER_TEMP/pumpkin-new" "$RUNNER_TEMP/pumpkin-new-copy"
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-old" --parity "$RUNNER_TEMP/pumpkin-new" \
+            --perlin "$RUNNER_TEMP/pumpkin-old-copy" --integrated "$RUNNER_TEMP/pumpkin-new-copy"
+          rm -- "$RUNNER_TEMP/pumpkin-old-copy" "$RUNNER_TEMP/pumpkin-new-copy"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          split = json.loads((root / 'split-builds.json').read_text())
+          ab = {
+              'old-base': split['upstream-base'],
+              'new-base': split['parity-only'],
+          }
+          (root / 'ab-builds.json').write_text(json.dumps(ab, indent=2) + '\n')
+          print('AB_BUILDS=' + ','.join(ab))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          if len(overworld) < 4:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} overworld regions')
+          print(f'FROZEN_FIXTURE_REGIONS={len(overworld)}')
+          print('FROZEN_FIXTURE_NOTE=one fixture generated here and used unchanged by both bases')
+          PY
+
+      - name: Measure old base against new base back to back
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ab"
+          python3 benchmark_sustained.py "$out/assets/ab-builds.json" "$out/assets/swarm" "$out/ab" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 6 \
+            --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/ab/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = [r for r in json.loads(Path(sys.argv[1]).read_text()) if r.get('valid')]
+          groups = {}
+          for row in rows:
+              groups.setdefault(row['label'], []).append(row)
+          table = []
+          for label, rs in groups.items():
+              mspt = [r['fixed_window']['rolling_mspt_median'] for r in rs]
+              tps = [r['fixed_window']['game_tps'] for r in rs]
+              cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in rs]
+              med = median(mspt)
+              spread = (max(mspt) - min(mspt)) / med
+              table.append((med, label, median(tps), median(cpu), spread, len(rs)))
+          table.sort()
+          print(f'AB_LOAD={rows[0]["bots"]} repeats={len(rows)//max(1,len(groups))}')
+          for med, label, tps, cpu, spread, n in table:
+              print(f'AB_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% '
+                    f'tps={tps:.3f} cpu={cpu:.2f}% runs={n}')
+          if len(table) != 2:
+              raise SystemExit('expected exactly two builds in the A/B')
+          (old_med, old_label, *_ ), (new_med, new_label, *_ ) = table
+          old = groups[old_label]; new = groups[new_label]
+          old_spread = (max(r['fixed_window']['rolling_mspt_median'] for r in old)
+                        - min(r['fixed_window']['rolling_mspt_median'] for r in old)) / old_med
+          new_spread = (max(r['fixed_window']['rolling_mspt_median'] for r in new)
+                        - min(r['fixed_window']['rolling_mspt_median'] for r in new)) / new_med
+          band = max(2 * max(old_spread, new_spread), 0.02)
+          delta = (new_med - old_med) / old_med
+          verdict = 'tie' if abs(delta) <= band else ('new is slower' if delta > 0 else 'new is faster')
+          print(f'AB_RESULT old={old_med:.2f}ms new={new_med:.2f}ms delta={delta*100:+.1f}% '
+                f'tie_band={band*100:.1f}% verdict={verdict}')
+          print('AB_NOTE=positive delta means the two upstream commits made the base slower; '
+                'inside the tie band it is not a measured difference')
+          PY
+
+  profile:
+    # Started by a commit message containing [profile]. This repository allows only this workflow file
+    # to run on push, so the profile rides in it like the A/B does. It profiles the integrated build at
+    # two loads, with perf attached to the server the harness itself starts, and rolls the samples up by
+    # module and by subsystem. It measures; it claims no speedup.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[profile]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOADS: '60 90'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          # Same key as the comparison job, on purpose: profiling must not pay for a build the
+          # comparison already did, and the binary it profiles must be the one it measured.
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Require the cached binaries instead of rebuilding them here
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "PROFILE_NO_CACHE=1 pumpkin-$tree is missing, so the cache for this exact source has expired" >&2
+              echo 'Run the frozen comparison again to rebuild the four executables, then re-run this job.' >&2
+              exit 1
+            fi
+          done
+          sha256sum "$RUNNER_TEMP"/pumpkin-integrated
+          echo "PROFILE_BINARIES_FROM_CACHE=${{ steps.binary-cache.outputs.cache-hit == 'true' }}"
+
+      - name: Install perf and let it sample this user's processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" || true
+          candidate=$(command -v perf || true)
+          if test -z "$candidate" || ! "$candidate" --version >/dev/null 2>&1; then
+            candidate=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          fi
+          test -n "$candidate"
+          "$candidate" --version
+          echo "PERF_BINARY=$candidate" >> "$GITHUB_ENV"
+          # perf_event_paranoid above 1 blocks even self-profiling on these images.
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          cat /proc/sys/kernel/perf_event_paranoid
+
+      - name: Prepare pinned clients and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          mkdir "$out"
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          comparison = json.loads((root / 'comparison-builds.json').read_text())
+          profile = {'integrated': comparison['integrated']}
+          (root / 'profile-builds.json').write_text(json.dumps(profile, indent=2) + '\n')
+          print('PROFILE_BUILD=' + json.dumps(profile))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} overworld regions, {entries} chunk entries')
+          print(f'PROFILE_FIXTURE_REGIONS={len(overworld)} PROFILE_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Profile the integrated build at each load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          for load in $LOADS; do
+            python3 benchmark_sustained.py "$out/assets/profile-builds.json" "$out/assets/swarm" "$out/profile-$load" \
+              --fixture "$out/fixture" --bots "$load" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 1 \
+              --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence \
+              --perf-record "$out/perf-$load.data"
+            ls -l "$out/perf-$load.data"
+            python3 - "$out/profile-$load/results.json" "$load" <<'PY'
+          import json, sys
+          from pathlib import Path
+          row = json.loads(Path(sys.argv[1]).read_text())[0]
+          perf = row.get('perf') or {}
+          print('PROFILE_LOAD=' + sys.argv[2] + ' valid=' + str(row.get('valid')))
+          print('PROFILE_PERF_RETURNCODE=' + str(perf.get('returncode')))
+          if row.get('fixed_window'):
+              w = row['fixed_window']
+              print(f"PROFILE_WINDOW load={sys.argv[2]} mspt_median={w['rolling_mspt_median']:.2f} "
+                    f"tps={w['game_tps']:.3f} server_cpu={w['server_cpu_pct_one_core']:.2f}%")
+          if perf.get('output'):
+              print('PROFILE_PERF_OUTPUT=' + perf['output'].strip().replace('\n', ' | '))
+          PY
+          done
+
+      - name: Roll both profiles up by module and subsystem
+        if: always()
+        working-directory: harness
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/frozen"
+          args=""
+          for load in $LOADS; do
+            test -f "$out/perf-$load.data" || { echo "PROFILE_FAILED=no perf file for load $load" >&2; exit 1; }
+            args="$args $load:$out/perf-$load.data"
+          done
+          python3 - $args <<'PY'
+          import os, re, subprocess, sys
+
+          perf = os.environ.get('PERF_BINARY') or 'perf'
+          row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+(\S+)\s+(\S+)\s+(\[[a-zA-Z.]+\])\s+(.*)$')
+          crate = re.compile(r'(pumpkin_[a-z_0-9]+)::([a-z_0-9]+)')
+          alloc = ('malloc', 'free', 'calloc', 'realloc', 'memcpy', 'memmove', 'memset',
+                   'operator new', 'operator delete')
+
+          def bucket(symbol, dso):
+              name = symbol.lower()
+              if any(a in name for a in alloc) or 'libc' in dso.lower():
+                  return 'allocator and memory copy'
+              if 'pumpkin' not in name and 'pumpkin' not in dso.lower():
+                  return 'other libraries and kernel'
+              if 'zlib' in name or 'deflate' in name or 'compress' in name:
+                  return 'chunk compression'
+              if 'biome' in name:
+                  return 'biome resolution'
+              if 'block_entity' in name:
+                  return 'block entities'
+              if 'redstone' in name:
+                  return 'redstone'
+              if 'entity_tracker' in name or 'broadcast' in name or 'update_player_in_view' in name:
+                  return 'entity tracking and broadcast'
+              if 'entity' in name:
+                  return 'entities other'
+              if 'palette' in name or 'chunk' in name or 'light' in name:
+                  return 'chunk sections and palettes'
+              if 'net' in name or 'protocol' in name or 'outgoing' in name or 'codec' in name or 'serial' in name:
+                  return 'networking and serialisation'
+              if 'block' in name:
+                  return 'blocks and block updates'
+              return 'other pumpkin'
+
+          summaries = {}
+          for spec in sys.argv[1:]:
+              load, path = spec.split(':', 1)
+              done = subprocess.run([perf, 'report', '--stdio', '-i', path, '--percent-limit', '0.05'],
+                                    capture_output=True, text=True)
+              if done.returncode != 0:
+                  raise SystemExit('PROFILE_FAILED=perf report failed for load ' + load + ': '
+                                   + (done.stderr or done.stdout)[-600:])
+              symbols = [m.groups() for m in (row.match(line) for line in done.stdout.splitlines()) if m]
+              if not symbols:
+                  raise SystemExit('PROFILE_FAILED=no symbol rows for load ' + load)
+              rows = [(float(p), c, d, k, s.strip()) for p, c, d, k, s in symbols]
+              listed = sum(r[0] for r in rows)
+              modules, buckets = {}, {}
+              for percent, command, dso, kind, symbol in rows:
+                  match = crate.search(symbol)
+                  modules[match.group(0) if match else 'not pumpkin'] = modules.get(match.group(0) if match else 'not pumpkin', 0.0) + percent
+                  buckets[bucket(symbol, dso)] = buckets.get(bucket(symbol, dso), 0.0) + percent
+              print(f'PROFILE_LOAD={load} symbols={len(rows)} listed_percent={listed:.1f}')
+              # Which thread the samples ran on decides whether the tick thread is the bottleneck or
+              # whether it is waiting while other threads burn the same core.
+              by_comm = subprocess.run([perf, 'report', '--stdio', '-i', path, '--sort', 'comm',
+                                        '--percent-limit', '0.2'], capture_output=True, text=True)
+              # The tick thread is the one that decides MSPT; list its own hot symbols, not the process-wide mix.
+              # The comm column is dropped by --sort dso,symbol, so read the rows raw instead of
+              # pattern-matching a fixed column layout; print rc and row count so an empty section explains itself.
+              tick = subprocess.run([perf, 'report', '--stdio', '-i', path, '--comm', 'Simulation-0',
+                                     '--sort', 'dso,symbol', '--percent-limit', '0.2'],
+                                    capture_output=True, text=True)
+              tick_rows = [l for l in tick.stdout.splitlines() if re.match(r'^\s*[0-9]+\.[0-9]+%', l)]
+              print(f'PROFILE_TICK load={load} rc={tick.returncode} rows={len(tick_rows)}')
+              for line in tick_rows[:25]:
+                  print('  ' + line.strip()[:120])
+              if by_comm.returncode == 0:
+                  print(f'PROFILE_THREADS load={load}')
+                  comm_row = re.compile(r'^\s*([0-9]+\.[0-9]+)%\s+(\S.*?)\s*$')
+                  for line in by_comm.stdout.splitlines():
+                      match = comm_row.match(line)
+                      if match and not line.lstrip().startswith('#'):
+                          print(f'  {float(match.group(1)):6.2f}%  {match.group(2)[:60]}')
+              print(f'PROFILE_MODULES load={load}')
+              for name, percent in sorted(modules.items(), key=lambda kv: -kv[1])[:14]:
+                  print(f'  {percent:6.2f}%  {name}')
+              print(f'PROFILE_BUCKETS load={load}')
+              for name, percent in sorted(buckets.items(), key=lambda kv: -kv[1]):
+                  print(f'  {percent:6.2f}%  {name}')
+              print(f'PROFILE_TOP load={load}')
+              for percent, command, dso, kind, symbol in rows[:15]:
+                  print(f'  {percent:6.2f}%  {symbol[:120]}')
+              summaries[load] = (buckets, listed, len(rows))
+
+          loads = list(summaries)
+          if len(loads) > 1:
+              print('PROFILE_COMPARE buckets, percent of listed samples')
+              names = sorted({n for buckets, _, _ in summaries.values() for n in buckets},
+                             key=lambda n: -sum(b.get(n, 0.0) for b, _, _ in summaries.values()))
+              header = '  '.join(f'load {l:>4s}' for l in loads)
+              print(f'  {"subsystem":34s}  {header}')
+              for name in names:
+                  values = '  '.join(f'{summaries[l][0].get(name, 0.0):8.2f}' for l in loads)
+                  print(f'  {name:34s}  {values}')
+          print('PROFILE_NOTE=flat symbols at 999 Hz over the steady window of one integrated-build run per load; '
+                'perf itself costs CPU, so the load column is the load offered, not the load achieved')
+          PY
+
+  r7-ab:
+    # Started by a commit message containing [r7ab]. Two commits of this fork that differ only by the
+    # biome-layout cache, built and measured back to back at a fixed load, so the cache is a measured
+    # delta and not a profile share. This workflow file is the only one the repository lets run on push.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[r7ab]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      BEFORE_SHA: 6e8506cd2f8517887ab354eba583d948e8e73fbe
+      AFTER_SHA: bed8ca1ced92c5dcf78cdf6aa26f57c2da572e2c
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '90'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach FETCH_HEAD
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Build the two fork commits with identical options
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          for pair in "before $BEFORE_SHA" "after $AFTER_SHA"; do
+            set -- $pair
+            name=$1; sha=$2
+            git init "$name"
+            git -C "$name" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+            git -C "$name" fetch --depth=1 origin "$sha"
+            git -C "$name" checkout --detach FETCH_HEAD
+            test "$(git -C "$name" rev-parse HEAD)" = "$sha"
+            git -C "$name" submodule update --init --recursive --depth=1
+            (cd "$name" && cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin)
+            install -m 0755 "$name/target/release/pumpkin" "$RUNNER_TEMP/pumpkin-$name"
+          done
+          sha256sum "$RUNNER_TEMP/pumpkin-before" "$RUNNER_TEMP/pumpkin-after"
+          if cmp -s "$RUNNER_TEMP/pumpkin-before" "$RUNNER_TEMP/pumpkin-after"; then
+            echo 'the two commits produced identical binaries; nothing to compare' >&2
+            exit 1
+          fi
+
+      - name: Prepare the pinned clients, Calcite and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r7ab"
+          mkdir "$out"
+          # prepare_frozen_runtime.py insists on four distinct variant binaries; the two extra paths are
+          # copies used only to satisfy that, and the A/B below measures before-cache and after-cache alone.
+          cp "$RUNNER_TEMP/pumpkin-before" "$RUNNER_TEMP/pumpkin-before-copy"
+          cp "$RUNNER_TEMP/pumpkin-after" "$RUNNER_TEMP/pumpkin-after-copy"
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-before" --parity "$RUNNER_TEMP/pumpkin-after" \
+            --perlin "$RUNNER_TEMP/pumpkin-before-copy" --integrated "$RUNNER_TEMP/pumpkin-after-copy"
+          rm -- "$RUNNER_TEMP/pumpkin-before-copy" "$RUNNER_TEMP/pumpkin-after-copy"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          split = json.loads((root / 'split-builds.json').read_text())
+          ab = {'before-cache': split['upstream-base'], 'after-cache': split['parity-only']}
+          (root / 'r7ab-builds.json').write_text(json.dumps(ab, indent=2) + '\n')
+          print('R7AB_BUILDS=' + ','.join(ab))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          if not (fixture / 'level.dat').is_file():
+              raise SystemExit('fixture has no level.dat')
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} regions, {entries} chunk entries')
+          print(f'R7AB_FIXTURE_REGIONS={len(overworld)} R7AB_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Measure the two commits back to back at the fixed load
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/r7ab"
+          python3 benchmark_sustained.py "$out/assets/r7ab-builds.json" "$out/assets/swarm" "$out/ab" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat 6 \
+            --recovery-seconds 5 15 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/ab/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = [r for r in json.loads(Path(sys.argv[1]).read_text()) if r.get('valid')]
+          groups = {}
+          for row in rows:
+              groups.setdefault(row['label'], []).append(row)
+          table = []
+          for label, rs in groups.items():
+              mspt = [r['fixed_window']['rolling_mspt_median'] for r in rs]
+              cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in rs]
+              tps = [r['fixed_window']['game_tps'] for r in rs]
+              med = median(mspt)
+              table.append((med, label, median(tps), median(cpu), (max(mspt) - min(mspt)) / med, len(rs)))
+          table.sort()
+          print(f'R7AB_LOAD={rows[0]["bots"]} repeats={len(rows)//max(1, len(groups))}')
+          for med, label, tps, cpu, spread, n in table:
+              print(f'R7AB_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% tps={tps:.3f} cpu={cpu:.2f}% runs={n}')
+          if len(table) != 2:
+              raise SystemExit('expected exactly two builds in the A/B')
+          # Label the rows by name: the table is sorted by MSPT, so position says nothing about which
+          # variant it is, and reading it positionally reversed the labels on the first run.
+          by_label = {label: med for med, label, *_ in table}
+          before_med, after_med = by_label['before-cache'], by_label['after-cache']
+          before, after = groups['before-cache'], groups['after-cache']
+          spread = max((max(r['fixed_window']['rolling_mspt_median'] for r in g)
+                        - min(r['fixed_window']['rolling_mspt_median'] for r in g))
+                       / median(r['fixed_window']['rolling_mspt_median'] for r in g)
+                       for g in (before, after))
+          band = max(2 * spread, 0.02)
+          delta = (after_med - before_med) / before_med
+          verdict = 'tie' if abs(delta) <= band else ('cache is slower' if delta > 0 else 'cache is faster')
+          print(f'R7AB_RESULT before={before_med:.2f}ms after={after_med:.2f}ms delta={delta*100:+.1f}% '
+                f'tie_band={band*100:.1f}% verdict={verdict}')
+          print('R7AB_NOTE=negative delta means the biome-layout cache is faster; inside the band it is not a measured difference')
+          PY
+
+  calcite-check:
+    # Started by a commit message containing [ccal]. Re-measures Calcite alone at the comparison load
+    # with more repeats than the grid used, because the grid's Calcite row carried a 16.1% spread while
+    # every Pumpkin row sat at 2-4%. A headline built on the noisiest row in the table is not evidence.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[ccal]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '90'
+      REPEAT: '8'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach FETCH_HEAD
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Prepare the pinned clients and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ccal"
+          mkdir "$out"
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "CCAL_NO_CACHE=1 pumpkin-$tree is missing; run the frozen comparison first" >&2
+              exit 1
+            fi
+          done
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          comparison = json.loads((root / 'comparison-builds.json').read_text())
+          only = {'calcite': comparison['calcite']}
+          (root / 'calcite-only.json').write_text(json.dumps(only, indent=2) + '\n')
+          print('CCAL_BUILD=' + json.dumps(only))
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} regions, {entries} entries')
+          print(f'CCAL_FIXTURE_REGIONS={len(overworld)} CCAL_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Measure Calcite alone with more repeats
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ccal"
+          python3 benchmark_sustained.py "$out/assets/calcite-only.json" "$out/assets/swarm" "$out/calcite" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat "$REPEAT" \
+            --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/calcite/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = json.loads(Path(sys.argv[1]).read_text())
+          valid = [r for r in rows if r.get('valid')]
+          print(f'CCAL_TRIALS={len(rows)} valid={len(valid)}')
+          if len(valid) != len(rows):
+              print('CCAL_INVALID=' + json.dumps([{k: r.get(k) for k in ('trial', 'valid', 'reason')} for r in rows if not r.get('valid')]))
+          if not valid:
+              raise SystemExit('CCAL_FAILED=no valid Calcite trial')
+          mspt = sorted(r['fixed_window']['rolling_mspt_median'] for r in valid)
+          cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in valid]
+          tps = [r['fixed_window']['game_tps'] for r in valid]
+          med = median(mspt)
+          spread = (mspt[-1] - mspt[0]) / med
+          print('CCAL_RUNS=' + json.dumps([round(v, 2) for v in mspt]))
+          print(f'CCAL_BUILD=calcite mspt_median={med:.2f} min={mspt[0]:.2f} max={mspt[-1]:.2f} '
+                f'spread={spread*100:.1f}% tps={median(tps):.3f} cpu={median(cpu):.2f}% runs={len(valid)}')
+          print(f'CCAL_CI95=about +/-{(1.96 * (spread / 2) / (len(valid) ** 0.5)) * 100:.1f}% of the median from this spread alone')
+          print('CCAL_NOTE=one build, one load, one runner; this tightens the Calcite row of the comparison grid and is not a new comparison')
+          PY
+
+  level-sweep:
+    # Started by a commit message containing [lvl]. One binary, three configs: the default level, the
+    # fastest level, and compression effectively off. This measures how much of the 22% compression cost
+    # is level-dependent and what it costs in bytes on the wire. It is a tradeoff measurement, not a fix.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[lvl]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      LOAD: '90'
+      REPEAT: '4'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach FETCH_HEAD
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_sustained.py harness/make_world_fixture.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Prepare the pinned clients and the one frozen fixture
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lvl"
+          mkdir "$out"
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "LVL_NO_CACHE=1 pumpkin-$tree is missing; run the frozen comparison first" >&2
+              exit 1
+            fi
+          done
+          python3 prepare_frozen_runtime.py "$out/assets" \
+            --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity" \
+            --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          comparison = json.loads((root / 'comparison-builds.json').read_text())
+          base = dict(comparison['integrated'])
+          sweep = {}
+          for label, fragment in (('level-default', ''),
+                                  ('level-1', '[networking.java.compression]\nlevel=1\n'),
+                                  ('compression-off', '[networking.java.compression]\nthreshold=2097152\n')):
+              variant = dict(base)
+              if fragment:
+                  variant['toml'] = fragment
+              sweep[label] = variant
+          (root / 'level-sweep.json').write_text(json.dumps(sweep, indent=2) + '\n')
+          print('LVL_BUILDS=' + ','.join(sweep))
+          print('LVL_NOTE=one binary, three configs; level-default is the shipped default of 4')
+          PY
+          python3 make_world_fixture.py "$out/assets/calcite.json" "$out/fixture" "$RUNNER_TEMP/fixture-scratch"
+          python3 - "$out/fixture" <<'PY'
+          import sys
+          from pathlib import Path
+          fixture = Path(sys.argv[1])
+          regions = sorted(fixture.rglob('region/r.*.*.mca'))
+          overworld = [r for r in regions if r.parent.parent.name in ('overworld', 'world') or r.parent.parent == fixture]
+          entries = sum(1 for r in overworld for i in range(1024) if r.read_bytes()[:4096][i*4:(i+1)*4] != b'\x00\x00\x00\x00')
+          if len(overworld) < 4 or entries < 1024:
+              raise SystemExit(f'fixture looks incomplete: {len(overworld)} regions, {entries} entries')
+          print(f'LVL_FIXTURE_REGIONS={len(overworld)} LVL_FIXTURE_CHUNKS={entries}')
+          PY
+
+      - name: Measure the three compression settings back to back
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lvl"
+          python3 benchmark_sustained.py "$out/assets/level-sweep.json" "$out/assets/swarm" "$out/sweep" \
+            --fixture "$out/fixture" --bots "$LOAD" --rate 16 --warm 45 --steady 40 --spacing 5 --repeat "$REPEAT" \
+            --recovery-seconds 5 --distinct-cores --discard-worlds --full-evidence
+          python3 - "$out/sweep/results.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from statistics import median
+          rows = [r for r in json.loads(Path(sys.argv[1]).read_text()) if r.get('valid')]
+          groups = {}
+          for row in rows:
+              groups.setdefault(row['label'], []).append(row)
+          print(f'LVL_LOAD={rows[0]["bots"]} repeats={len(rows)//max(1, len(groups))}')
+          def wire_of(rs):
+              values = [r['client_fixed_window']['received_wire_bytes_per_s'] for r in rs if r.get('client_fixed_window')]
+              return median(values) if values else 0.0
+          for label in ('level-default', 'level-1', 'compression-off'):
+              rs = groups.get(label) or []
+              if not rs:
+                  print(f'LVL_BUILD={label} MISSING')
+                  continue
+              mspt = [r['fixed_window']['rolling_mspt_median'] for r in rs]
+              cpu = [r['fixed_window']['server_cpu_pct_one_core'] for r in rs]
+              tps = [r['fixed_window']['game_tps'] for r in rs]
+              med = median(mspt)
+              spread = (max(mspt) - min(mspt)) / med
+              print(f'LVL_BUILD={label} mspt_median={med:.2f} spread={spread*100:.1f}% tps={median(tps):.3f} '
+                    f'cpu={median(cpu):.2f}% wire_mib_s={wire_of(rs)/1048576:.2f} runs={len(rs)}')
+          base = groups.get('level-default') or []
+          if base:
+              base_med = median(r['fixed_window']['rolling_mspt_median'] for r in base)
+              base_wire = wire_of(base)
+              for label in ('level-1', 'compression-off'):
+                  rs = groups.get(label) or []
+                  if not rs:
+                      continue
+                  med = median(r['fixed_window']['rolling_mspt_median'] for r in rs)
+                  wire = wire_of(rs)
+                  delta = (med - base_med) / base_med
+                  wire_delta = (wire - base_wire) / base_wire if base_wire else 0.0
+                  print(f'LVL_DELTA {label}: mspt {delta*100:+.1f}% wire {wire_delta*100:+.1f}% against level-default')
+          print('LVL_SUMMARY=negative mspt delta is faster; the wire delta is the bandwidth price; one binary, one load, one runner')
+          PY
+
+  gen-profile:
+    # Started by a commit message containing [gen]. It profiles the world generator in process,
+    # through the criterion benchmarks that already ship in pumpkin-world: no server, no clients, no
+    # fixture. It measures where generation time goes and claims no speedup.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[gen]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - name: Check out the exact commit under test
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init src
+          git -C src remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C src fetch --depth=1 origin "$GITHUB_SHA"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Install the toolchain and perf
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" || true
+          candidate=$(command -v perf || true)
+          if test -z "$candidate" || ! "$candidate" --version >/dev/null 2>&1; then
+            candidate=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          fi
+          test -n "$candidate"
+          "$candidate" --version
+          echo "PERF_BINARY=$candidate" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          # Sampling was throttled to roughly 13 Hz on the first generation run, which left a few
+          # dozen samples per stage; print the limits so the next run explains itself.
+          sudo sysctl -w kernel.perf_event_max_sample_rate=100000 || true
+          echo "PERF_LIMITS paranoid=$(cat /proc/sys/kernel/perf_event_paranoid) max_sample_rate=$(cat /proc/sys/kernel/perf_event_max_sample_rate)"
+
+      - name: Build the generation benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src
+          cargo +"$RUST_VERSION" bench --locked -p pumpkin-world --bench chunk_gen --bench chunk --no-run 2>&1 | tee /tmp/bench-build.log
+          # Criterion benches are placed under target/release/build/<crate>/<hash>/out/, not deps/,
+          # so read the executable paths cargo prints instead of guessing the directory.
+          for name in chunk_gen chunk; do
+            rel=$(sed -n "s|^ *Executable benches/${name}\.rs (\(.*\))$|\1|p" /tmp/bench-build.log | tail -1)
+            test -n "$rel"
+            bin="$(pwd)/$rel"
+            test -x "$bin"
+            echo "GEN_BENCH_BIN_${name}=$bin" >> "$GITHUB_ENV"
+            echo "GEN_BENCH_FOUND=${name}:${bin}"
+          done
+
+      - name: Time and profile each generation stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Criterion's --profile-time mode returned in 0.03 s per benchmark here, which left 101
+          # samples for the whole run. Each stage now runs in its normal measurement mode under perf,
+          # one at a time, so the samples belong to that stage and the time line is a real estimate.
+          for stage in full_chunk_generation biomes_generation noise_generation surface_generation \
+                       carvers_generation features_generation structure_starts_generation \
+                       structure_references_generation lighting_generation level_chunk_conversion; do
+            "$PERF_BINARY" record -F 999 -o "gen-$stage.data" -- \
+              "$GEN_BENCH_BIN_chunk_gen" "$stage" --sample-size 10 --measurement-time 25 --warm-up-time 3 \
+              > "gen-$stage.out" 2>&1 || true
+            grep -E 'Captured and wrote' "gen-$stage.out" | sed "s/^/GEN_RECORD $stage /" || true
+            grep -E 'time:' "gen-$stage.out" | sed "s/^/GEN_TIME $stage /" || true
+            grep -E 'Warning|Unable to complete' "gen-$stage.out" | head -2 | sed "s/^/GEN_WARN $stage /" || true
+            "$PERF_BINARY" report --stdio -i "gen-$stage.data" --sort dso,symbol --percent-limit 1.0 > "gen-$stage.txt"
+            awk -v stage="$stage" 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 12) { print "GEN_TOP " stage " " $0; shown++ } }' "gen-$stage.txt"
+            echo "GEN_SAMPLES $stage $(grep -c '%' "gen-$stage.txt")"
+            tail -n 8 "gen-$stage.out" | sed "s/^/GEN_OUT $stage /" || true
+          done
+
+  pregen:
+    # Started by a commit message containing [pregen]. It generates the same 1024 chunks on Calcite,
+    # stock Pumpkin and the integrated build on one pinned core, and records wall time, process CPU
+    # seconds, peak RSS and whether every saved chunk came out full. It measures; it claims no speedup.
+    if: github.repository_id == '1512682582' && github.repository_owner == 'Senelis123' && github.actor == 'Senelis123' && contains(github.event.head_commit.message, '[pregen]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RUST_VERSION: '1.101.0'
+      UPSTREAM_BASE: c84377fd9156f0d03c0db45d516d01e685f31307
+      BENCHMARK_BASE: 5647f0c0d9b70b9b605c9a0845e9ca99f8c6e264
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      PREGEN_CPUS: '1'
+      PREGEN_REPEAT: '4'
+    steps:
+      - name: Check out the harness from this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init harness
+          git -C harness remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C harness fetch --depth=1 origin "$GITHUB_SHA"
+          git -C harness checkout --detach "$GITHUB_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          ls harness/prepare_frozen_runtime.py harness/benchmark_pregen_full.py harness/compare_pregen_terrain.py
+
+      - name: Restore the four release executables built for this exact source
+        id: binary-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/pumpkin-base
+            ${{ runner.temp }}/pumpkin-parity
+            ${{ runner.temp }}/pumpkin-perlin
+            ${{ runner.temp }}/pumpkin-integrated
+          key: dirtmc-binaries-r2-${{ hashFiles('parity-only.patch', 'perlin-only.patch', 'integration-lab.patch', 'split-parity-source.sha256', 'split-perlin-source.sha256', 'integration-lab-source.sha256') }}-${{ env.UPSTREAM_BASE }}-${{ env.BENCHMARK_BASE }}-${{ env.RUST_VERSION }}-${{ env.RUSTFLAGS }}
+
+      - name: Require the cached binaries instead of rebuilding them here
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in base parity perlin integrated; do
+            if ! test -x "$RUNNER_TEMP/pumpkin-$tree"; then
+              echo "PREGEN_NO_CACHE=1 pumpkin-$tree is missing, so the cache for this exact source has expired" >&2
+              echo 'Run the frozen comparison again to rebuild the four executables, then re-run this job.' >&2
+              exit 1
+            fi
+          done
+          sha256sum "$RUNNER_TEMP"/pumpkin-base "$RUNNER_TEMP"/pumpkin-integrated
+
+      - name: Prepare the pinned builds and the chunk loader
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          mkdir -p "$out"
+          python3 prepare_frozen_runtime.py "$out/assets"             --base "$RUNNER_TEMP/pumpkin-base" --parity "$RUNNER_TEMP/pumpkin-parity"             --perlin "$RUNNER_TEMP/pumpkin-perlin" --integrated "$RUNNER_TEMP/pumpkin-integrated"
+          python3 - "$out/assets" "$out/pregen-spec.json" "$RUNNER_TEMP/branch/pumpkin" "$RUNNER_TEMP/branch-parent/pumpkin" <<'PY'
+          import json, sys
+          from pathlib import Path
+          assets = Path(sys.argv[1])
+          comparison = json.loads((assets / 'comparison-builds.json').read_text())
+          # The dirtmc entry is the branch source built in this job, not the integrated patch build,
+          # so a generation change under test is the thing being measured.
+          spec = {
+              'calcite': comparison['calcite'],
+              'stock-pumpkin': comparison['stock-pumpkin'],
+              'dirtmc': {
+                  'engine': 'pumpkin',
+                  'argv': [sys.argv[3]],
+                  'plugin': comparison['stock-pumpkin']['plugin'],
+              },
+              # The parent commit of this branch, built the same way, so a generation change is
+              # measured against the exact source it replaces inside this run, not across runs.
+              'dirtmc-parent': {
+                  'engine': 'pumpkin',
+                  'argv': [sys.argv[4]],
+                  'plugin': comparison['stock-pumpkin']['plugin'],
+              },
+          }
+          for label, build in spec.items():
+              if build.get('engine') == 'pumpkin' and not build.get('plugin'):
+                  raise SystemExit(f'{label} has no chunk loader plugin')
+          Path(sys.argv[2]).write_text(json.dumps(spec, indent=2) + '\n')
+          print('PREGEN_BUILDS=' + ','.join(spec))
+          PY
+
+      - name: Build this branch's server
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          git init "$RUNNER_TEMP/branch"
+          git -C "$RUNNER_TEMP/branch" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/branch" fetch --depth=1 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/branch" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/branch" rev-parse HEAD)" = "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/branch"
+          cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
+          test -x target/release/pumpkin
+          cp target/release/pumpkin "$RUNNER_TEMP/branch/pumpkin"
+          sha256sum "$RUNNER_TEMP/branch/pumpkin"
+
+      - name: Build this branch's parent commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/branch-parent"
+          git -C "$RUNNER_TEMP/branch-parent" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/branch-parent" fetch --depth=2 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/branch-parent" checkout --detach "$GITHUB_SHA^"
+          test "$(git -C "$RUNNER_TEMP/branch-parent" rev-parse HEAD)" = "$(git -C "$RUNNER_TEMP/branch-parent" rev-parse FETCH_HEAD^)"
+          cd "$RUNNER_TEMP/branch-parent"
+          cargo +"$RUST_VERSION" build --locked --release -p pumpkin --bin pumpkin
+          test -x target/release/pumpkin
+          cp target/release/pumpkin "$RUNNER_TEMP/branch-parent/pumpkin"
+          sha256sum "$RUNNER_TEMP/branch-parent/pumpkin"
+
+      - name: Generate the same chunks on each build
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          # compare_pregen_terrain.py reads .mca region files through lz4.block, which the image
+          # does not ship; without it the run dies before the first server starts.
+          # The region reader needs both: lz4 for the chunk payloads and nbtlib for the chunk NBT.
+          python3 -m pip install --user --break-system-packages lz4 nbtlib || python3 -m pip install --user lz4 nbtlib
+          python3 -c 'import lz4.block, nbtlib; print("PREGEN_DEPS_OK")'
+          out="$RUNNER_TEMP/frozen"
+          python3 benchmark_pregen_full.py "$out/pregen-spec.json" "$out/pregen" \
+            --repeat "$PREGEN_REPEAT" --cpus "$PREGEN_CPUS" --distinct-cores --discard-worlds --balanced
+
+      - name: Install perf for the generation profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" || true
+          candidate=$(command -v perf || true)
+          if test -z "$candidate" || ! "$candidate" --version >/dev/null 2>&1; then
+            candidate=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          fi
+          test -n "$candidate"
+          "$candidate" --version
+          echo "PERF_BINARY=$candidate" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          sudo sysctl -w kernel.perf_event_max_sample_rate=100000 || true
+          echo "PERF_LIMITS paranoid=$(cat /proc/sys/kernel/perf_event_paranoid) max_sample_rate=$(cat /proc/sys/kernel/perf_event_max_sample_rate)"
+
+      - name: Profile this branch's own generation run
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A criterion bench measures one iteration and its trace is dominated by one-time setup,
+          # so the profile comes from the real run: one build, one trial, 1024 chunks on one pinned core.
+          out="$RUNNER_TEMP/frozen"
+          python3 - "$out/pregen-spec.json" "$out/pregen-profile-spec.json" <<'PY'
+          import json, sys
+          spec = json.loads(open(sys.argv[1]).read())
+          only = {'dirtmc': spec['dirtmc']}
+          open(sys.argv[2], 'w').write(json.dumps(only, indent=2) + '\n')
+          print('PROFILE_BUILDS=' + ','.join(only))
+          PY
+          "$PERF_BINARY" record -F 999 -g -o gen-real.data -- \
+            python3 benchmark_pregen_full.py "$out/pregen-profile-spec.json" "$out/pregen-profile" \
+              --repeat 1 --cpus 1 --distinct-cores --discard-worlds || true
+          "$PERF_BINARY" report --stdio -i gen-real.data --sort dso,symbol --percent-limit 0.5 > gen-real.txt || true
+          awk 'BEGIN{shown=0} /^[ ]*[0-9]+\.[0-9]+%/ { if (shown < 30) { print "GENREAL " $0; shown++ } }' gen-real.txt || true
+          grep -E 'PREGEN ' gen-real.txt || true
+
+      - name: Summarise wall time, CPU and peak memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frozen"
+          python3 - "$out/pregen/results.json" <<'PY'
+          import json, statistics, sys
+          rows = json.loads(open(sys.argv[1]).read())
+          by = {}
+          for row in rows:
+              by.setdefault(row['label'], []).append(row)
+          for label, items in by.items():
+              wall = statistics.median(i['pregen_save_s'] for i in items)
+              cpu = statistics.median(i['process_tree_cpu_s'] for i in items)
+              rss = statistics.median(i['sampled_peak_rss_mib'] for i in items)
+              states = items[0]['states']
+              print(f'PREGEN {label} trials={len(items)} wall_median_s={wall:.3f} '
+                    f'cpu_median_s={cpu:.3f} peak_rss_median_mib={rss:.1f} states={states}')
+          PY

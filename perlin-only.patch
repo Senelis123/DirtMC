@@ -1,0 +1,101 @@
+diff --git a/crates/pumpkin-util/src/noise/perlin.rs b/crates/pumpkin-util/src/noise/perlin.rs
+index 8dd20be9..26f5078c 100644
+--- a/crates/pumpkin-util/src/noise/perlin.rs
++++ b/crates/pumpkin-util/src/noise/perlin.rs
+@@ -277,6 +277,28 @@ impl PerlinNoise {
+     }
+ }
+ 
++// The vertical coordinates are identical for every X/Z column. Keep the
++// usual coarse worldgen volume (49 Y samples) on the stack, and support
++// taller volumes without imposing a fixed size limit.
++fn volume_y_samples<'a>(
++    volume: &DensityVolume,
++    scratch: &'a mut [(i32, f32, f32); 64],
++    mut sample: impl FnMut(i32) -> (i32, f32, f32),
++) -> std::borrow::Cow<'a, [(i32, f32, f32)]> {
++    if let Some(rows) = scratch.get_mut(..volume.size_y) {
++        for (index, row) in rows.iter_mut().enumerate() {
++            *row = sample(volume.block_y(index));
++        }
++        std::borrow::Cow::Borrowed(rows)
++    } else {
++        std::borrow::Cow::Owned(
++            (0..volume.size_y)
++                .map(|i| sample(volume.block_y(i)))
++                .collect(),
++        )
++    }
++}
++
+ impl Noise for PerlinNoise {
+     fn get(&self, x: f64, y: f64, z: f64) -> f32 {
+         let x = wrap(x) + self.offset_x;
+@@ -338,6 +360,13 @@ impl Noise for PerlinNoise {
+             }
+             return;
+         }
++        let mut y_scratch = [(0, 0.0, 0.0); 64];
++        let y_samples = volume_y_samples(volume, &mut y_scratch, |block_y| {
++            let y = wrap(f64::from(block_y) * y_scale) + self.offset_y;
++            let floor_y = floor_to_i32(y);
++            let relative_y = (y - f64::from(floor_y)) as f32;
++            (floor_y, smoothstep(relative_y), relative_y)
++        });
+         let mut index = 0;
+         for index_z in 0..volume.size_z {
+             let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + self.offset_z;
+@@ -352,11 +381,7 @@ impl Noise for PerlinNoise {
+                 let x1 = self.permute(floor_x + 1);
+                 let alpha_x = smoothstep(relative_x);
+                 let mut last_floor_y = i32::MIN;
+-                for index_y in 0..volume.size_y {
+-                    let y = wrap(f64::from(volume.block_y(index_y)) * y_scale) + self.offset_y;
+-                    let floor_y = floor_to_i32(y);
+-                    let relative_y = (y - f64::from(floor_y)) as f32;
+-                    let alpha_y = smoothstep(relative_y);
++                for &(floor_y, alpha_y, relative_y) in y_samples.iter() {
+                     if last_floor_y != floor_y {
+                         self.corners(
+                             x0,
+@@ -437,6 +462,17 @@ impl Noise for SmearedPerlinNoise {
+         amplitude: f32,
+     ) {
+         let mut corners = Corners::zero();
++        let mut y_scratch = [(0, 0.0, 0.0); 64];
++        let y_samples = volume_y_samples(volume, &mut y_scratch, |block_y| {
++            let original_y = f64::from(block_y) * y_scale;
++            let y = wrap(original_y) + self.noise.offset_y;
++            let floor_y = floor_to_i32(y);
++            let relative_y = y - f64::from(floor_y);
++            let alpha_y = smoothstep(relative_y as f32);
++            let fudged_relative_y =
++                (relative_y - self.compute_fudge_y(original_y, relative_y)) as f32;
++            (floor_y, alpha_y, fudged_relative_y)
++        });
+         let mut index = 0;
+         for index_z in 0..volume.size_z {
+             let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + self.noise.offset_z;
+@@ -451,12 +487,7 @@ impl Noise for SmearedPerlinNoise {
+                 let x1 = self.noise.permute(floor_x + 1);
+                 let alpha_x = smoothstep(relative_x);
+                 let mut last_floor_y = i32::MIN;
+-                for index_y in 0..volume.size_y {
+-                    let original_y = f64::from(volume.block_y(index_y)) * y_scale;
+-                    let y = wrap(original_y) + self.noise.offset_y;
+-                    let floor_y = floor_to_i32(y);
+-                    let relative_y = y - f64::from(floor_y);
+-                    let alpha_y = smoothstep(relative_y as f32);
++                for &(floor_y, alpha_y, fudged_relative_y) in y_samples.iter() {
+                     if last_floor_y != floor_y {
+                         self.noise.corners(
+                             x0,
+@@ -469,8 +500,6 @@ impl Noise for SmearedPerlinNoise {
+                         );
+                         last_floor_y = floor_y;
+                     }
+-                    let fudged_relative_y =
+-                        (relative_y - self.compute_fudge_y(original_y, relative_y)) as f32;
+                     buffer[index] +=
+                         amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
+                     index += 1;

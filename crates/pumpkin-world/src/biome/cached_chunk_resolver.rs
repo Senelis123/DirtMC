@@ -13,14 +13,14 @@ const QUART_PER_SECTION: usize = 4;
 const MARGIN: i32 = 1;
 const SIZE: usize = 6;
 const CELLS: usize = 5;
+const BLOCKS_PER_QUART: usize = 4;
+const BLOCKS_PER_CELL: usize = BLOCKS_PER_QUART.pow(3);
+const CORNERS: usize = 8;
 
 pub struct CachedChunkBiomeResolver {
     noise_biomes: Box<[u8]>,
     fiddle: Box<[[f64; 3]]>,
     y_size: usize,
-    min_quart_x: i32,
-    min_quart_y: i32,
-    min_quart_z: i32,
 }
 
 impl CachedChunkBiomeResolver {
@@ -92,9 +92,6 @@ impl CachedChunkBiomeResolver {
             noise_biomes,
             fiddle,
             y_size,
-            min_quart_x,
-            min_quart_y,
-            min_quart_z,
         }
     }
 
@@ -115,27 +112,100 @@ impl CachedChunkBiomeResolver {
         }
 
         let min_quart_y_below_section = min_quart_y_in_section - 1;
-        let mut uniform_cells = [None; CELLS * CELLS * CELLS];
+        // Interpolate by cell, retaining the palette's original y/z/x input order.
+        let mut interpolated = [[0; BLOCKS_PER_CELL]; CELLS * CELLS * CELLS];
         for quart_x in 0..CELLS {
             for quart_y in 0..CELLS {
                 for quart_z in 0..CELLS {
-                    uniform_cells[(quart_x * CELLS + quart_y) * CELLS + quart_z] =
-                        self.uniform_cell(quart_x, min_quart_y_below_section + quart_y, quart_z);
+                    let cell = Self::cell_index(quart_x, quart_y, quart_z);
+                    let base = [quart_x, min_quart_y_below_section + quart_y, quart_z];
+                    if let Some(biome) = self.uniform_cell(base[0], base[1], base[2]) {
+                        interpolated[cell].fill(biome);
+                        continue;
+                    }
+                    let x_range = Self::section_cell_offsets(quart_x);
+                    let y_range = Self::section_cell_offsets(quart_y);
+                    let z_range = Self::section_cell_offsets(quart_z);
+                    let (corners, costs) = self.cell_corner_costs(base);
+                    let values = &mut interpolated[cell];
+                    for y in y_range {
+                        for x in x_range.clone() {
+                            let xy: [f64; CORNERS] =
+                                std::array::from_fn(|i| costs[0][x][i] + costs[1][y][i]);
+                            for z in z_range.clone() {
+                                // Ties must pick the first corner, exactly as in the vanilla loop.
+                                let distances = std::array::from_fn(|i| xy[i] + costs[2][z][i]);
+                                values[Self::block_index(x, y, z)] =
+                                    corners[Self::closest_corner(distances)];
+                            }
+                        }
+                    }
                 }
             }
         }
-
-        let min_x = (self.min_quart_x + MARGIN) << 2;
-        let min_y = ((self.min_quart_y + MARGIN) << 2) + (section_index as i32) * 16;
-        let min_z = (self.min_quart_z + MARGIN) << 2;
-        // Block b of an axis lies in interpolation cell (b + 2) / 4, see
-        // getInterpolationCellStart/End.
         SectionBiomePalette::from_fn(|x, y, z| {
-            let cell = (((x + 2) >> 2) * CELLS + ((y + 2) >> 2)) * CELLS + ((z + 2) >> 2);
-            uniform_cells[cell].unwrap_or_else(|| {
-                self.get_biome(min_x + x as i32, min_y + y as i32, min_z + z as i32)
-            })
+            let [x, y, z] = [x + 2, y + 2, z + 2];
+            let cell = Self::cell_index(
+                x / BLOCKS_PER_QUART,
+                y / BLOCKS_PER_QUART,
+                z / BLOCKS_PER_QUART,
+            );
+            interpolated[cell][Self::block_index(
+                x % BLOCKS_PER_QUART,
+                y % BLOCKS_PER_QUART,
+                z % BLOCKS_PER_QUART,
+            )]
         })
+    }
+
+    #[inline]
+    fn closest_corner(distances: [f64; CORNERS]) -> usize {
+        let closer = |a, b| if distances[a] > distances[b] { b } else { a };
+        let offsets = [closer(0, 1), closer(2, 3), closer(4, 5), closer(6, 7)];
+        closer(
+            closer(offsets[0], offsets[1]),
+            closer(offsets[2], offsets[3]),
+        )
+    }
+
+    const fn cell_index(x: usize, y: usize, z: usize) -> usize {
+        (x * CELLS + y) * CELLS + z
+    }
+
+    const fn block_index(x: usize, y: usize, z: usize) -> usize {
+        (y * BLOCKS_PER_QUART + z) * BLOCKS_PER_QUART + x
+    }
+
+    // Section-edge cells contribute only two blocks along the boundary axis.
+    fn section_cell_offsets(cell: usize) -> std::ops::Range<usize> {
+        if cell == 0 {
+            2..BLOCKS_PER_QUART
+        } else if cell == CELLS - 1 {
+            0..2
+        } else {
+            0..BLOCKS_PER_QUART
+        }
+    }
+
+    fn cell_corner_costs(
+        &self,
+        [x, y, z]: [usize; 3],
+    ) -> ([u8; CORNERS], [[[f64; CORNERS]; BLOCKS_PER_QUART]; 3]) {
+        let mut biomes = [0; CORNERS];
+        let mut costs = [[[0.0; CORNERS]; BLOCKS_PER_QUART]; 3];
+        for (i, biome) in biomes.iter_mut().enumerate() {
+            let offsets = [(i >> 2) & 1, (i >> 1) & 1, i & 1];
+            let index = Self::index(x + offsets[0], y + offsets[1], z + offsets[2], self.y_size);
+            let fiddle = self.fiddle[index];
+            *biome = self.noise_biomes[index];
+            for (axis, axis_costs) in costs.iter_mut().enumerate() {
+                for (block, block_costs) in axis_costs.iter_mut().enumerate() {
+                    let fract = block as f64 / BLOCKS_PER_QUART as f64 - offsets[axis] as f64;
+                    block_costs[i] = square_f64(fract + fiddle[axis]);
+                }
+            }
+        }
+        (biomes, costs)
     }
 
     fn has_several_possible_biomes(&self, min_quart_y_in_section: usize, first: u8) -> bool {
@@ -158,64 +228,91 @@ impl CachedChunkBiomeResolver {
         uniform.then_some(first)
     }
 
-    fn get_biome(&self, x: i32, y: i32, z: i32) -> u8 {
-        let abs_x = x - 2;
-        let abs_y = y - 2;
-        let abs_z = z - 2;
-        let parent_x = ((abs_x >> 2) - self.min_quart_x) as usize;
-        let parent_y = ((abs_y >> 2) - self.min_quart_y) as usize;
-        let parent_z = ((abs_z >> 2) - self.min_quart_z) as usize;
-        let fract_x = f64::from(abs_x & 3) / 4.0;
-        let fract_y = f64::from(abs_y & 3) / 4.0;
-        let fract_z = f64::from(abs_z & 3) / 4.0;
-
-        let mut min_i = 0;
-        let mut min_fiddled_distance = f64::INFINITY;
-        for i in 0..8 {
-            let x_even = (i & 4) == 0;
-            let y_even = (i & 2) == 0;
-            let z_even = (i & 1) == 0;
-            let corner = Self::index(
-                if x_even { parent_x } else { parent_x + 1 },
-                if y_even { parent_y } else { parent_y + 1 },
-                if z_even { parent_z } else { parent_z + 1 },
-                self.y_size,
-            );
-            let fiddle = self.fiddle[corner];
-            // Summed x, y, z here, unlike BiomeManager's z, y, x.
-            let next = square_f64(if x_even { fract_x } else { fract_x - 1.0 } + fiddle[0])
-                + square_f64(if y_even { fract_y } else { fract_y - 1.0 } + fiddle[1])
-                + square_f64(if z_even { fract_z } else { fract_z - 1.0 } + fiddle[2]);
-            if min_fiddled_distance > next {
-                min_i = i;
-                min_fiddled_distance = next;
-            }
-        }
-
-        self.noise_biome(
-            if (min_i & 4) == 0 {
-                parent_x
-            } else {
-                parent_x + 1
-            },
-            if (min_i & 2) == 0 {
-                parent_y
-            } else {
-                parent_y + 1
-            },
-            if (min_i & 1) == 0 {
-                parent_z
-            } else {
-                parent_z + 1
-            },
-        )
-    }
-
     fn noise_biome(&self, quart_x: usize, quart_y: usize, quart_z: usize) -> u8 {
         self.noise_biomes[Self::index(quart_x, quart_y, quart_z, self.y_size)]
     }
 
     const fn index(quart_x: usize, quart_y: usize, quart_z: usize, y_size: usize) -> usize {
         (quart_x * SIZE + quart_z) * y_size + quart_y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_biome(
+        resolver: &CachedChunkBiomeResolver,
+        section: usize,
+        x: usize,
+        y: usize,
+        z: usize,
+    ) -> u8 {
+        let [x, y, z] = [x + 2, section * 16 + y + 2, z + 2];
+        let fractions = [x & 3, y & 3, z & 3].map(|v| v as f64 / 4.0);
+        let base = [x >> 2, y >> 2, z >> 2];
+        let mut nearest_distance = f64::INFINITY;
+        let mut nearest_biome = 0;
+        for i in 0..8 {
+            let dx = (i >> 2) & 1;
+            let dy = (i >> 1) & 1;
+            let dz = i & 1;
+            let index = CachedChunkBiomeResolver::index(
+                base[0] + dx,
+                base[1] + dy,
+                base[2] + dz,
+                resolver.y_size,
+            );
+            let [fx, fy, fz] = resolver.fiddle[index];
+            let distance = square_f64((fractions[0] - dx as f64) + fx)
+                + square_f64((fractions[1] - dy as f64) + fy)
+                + square_f64((fractions[2] - dz as f64) + fz);
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                nearest_biome = resolver.noise_biomes[index];
+            }
+        }
+        nearest_biome
+    }
+
+    #[test]
+    fn preserves_interpolated_biomes_and_palette_order() {
+        for fixture in 0..4 {
+            let y_size = 3 * QUART_PER_SECTION + 2;
+            let mut resolver = CachedChunkBiomeResolver {
+                noise_biomes: vec![1; SIZE * y_size * SIZE].into_boxed_slice(),
+                fiddle: vec![[0.0; 3]; SIZE * y_size * SIZE].into_boxed_slice(),
+                y_size,
+            };
+            for x in 0..SIZE {
+                for z in 0..SIZE {
+                    for y in 0..y_size {
+                        let i = CachedChunkBiomeResolver::index(x, y, z, y_size);
+                        resolver.noise_biomes[i] = match fixture {
+                            0 => 1,
+                            1 => u8::from(x == 0 && z < 2),
+                            2 => ((x + y + z) % 2) as u8,
+                            _ => ((x * 11 + y * 7 + z * 13) % 29) as u8,
+                        };
+                        if fixture != 2 {
+                            // Mixed parity with zero offsets deliberately exercises exact ties.
+                            resolver.fiddle[i] =
+                                corner_offset(123, x as i32 - 41, y as i32 - 17, z as i32 + 3);
+                        }
+                    }
+                }
+            }
+            for section in 0..3 {
+                let actual = resolver.fill_section(section);
+                let expected = SectionBiomePalette::from_fn(|x, y, z| {
+                    reference_biome(&resolver, section, x, y, z)
+                });
+                assert_eq!(
+                    actual.to_palette_and_packed_data(8),
+                    expected.to_palette_and_packed_data(8),
+                    "fixture {fixture}, section {section}"
+                );
+            }
+        }
     }
 }
