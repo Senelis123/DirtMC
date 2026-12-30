@@ -175,6 +175,7 @@ impl<'de> FromToml<'de> for PumpkinConfig {
         let config_version: u32 = item
             .table_helper(ctx)?
             .optional("config_version")
+            .unwrap_or_default();
         let anti_xray = item
             .table_helper(ctx)?
             .optional("anti_xray")
