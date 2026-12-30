@@ -694,7 +694,6 @@ impl ChunkSections {
         self.block_revision
             .fetch_add(1, Ordering::Release);
     }
-    }
 
     #[must_use]
     pub fn get_block_absolute_y(
