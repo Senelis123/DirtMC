@@ -1,11 +1,11 @@
-# DeepslateMC performance benchmarks
+# DirtMC performance benchmarks
 
-DeepslateMC is a GPL-3.0 fork of [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin). This branch is for benchmarking only; it does not change server behavior, its license, or the plugin API.
+DirtMC is a GPL-3.0 fork of [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin). This branch is for benchmarking only; it does not change server behavior, its license, or the plugin API.
 
 ## Workloads
 
 - **Warm startup:** start and stop each server five times after priming its caches. Record time to the ready log and confirm the listener accepts a loopback connection. The initial run is excluded. Each engine reuses its own disposable world in this test.
-- **Pregeneration + save:** create fresh worlds from seed `114862964781274189`. Warm up on 64 chunk positions around the origin, then generate and save the same 1,024 positions near block coordinates (1,000,000, 1,000,000). Alternate order across repetitions. Read Anvil terrain indexes after shutdown and reject incomplete results. This checks that terrain entries exist, not that their contents are the same. Calcite uses native `pregen`. Pumpkin and DeepslateMC use the same ChunkLoader plugin file with Anvil output.
+- **Pregeneration + save:** create fresh worlds from seed `114862964781274189`. Warm up on 64 chunk positions around the origin, then generate and save the same 1,024 positions near block coordinates (1,000,000, 1,000,000). Alternate order across repetitions. Read Anvil terrain indexes after shutdown and reject incomplete results. This checks that terrain entries exist, not that their contents are the same. Calcite uses native `pregen`. Pumpkin and DirtMC use the same ChunkLoader plugin file with Anvil output.
 - **Live Java clients:** pregenerate a disposable hub, build a walking platform and clone that world for each variant. Run the same Calcite swarm with 8 joins per second, Java view/simulation distance 10, walking within 12 blocks of each start, chat and item-use attempts. Keep the server and client on separate logical CPUs. Run without plugins. Report last full initial view, kicks and deaths, game-clock TPS, rolling MSPT, sampled peak RSS and late server-process CPU. A dropped client invalidates the steady full-swarm performance result. This is not a player-capacity test or a dispersed survival workload.
 
 Tests bind Java to `127.0.0.1:25643` in disposable directories. Never use production worlds or production credentials. The first Calcite boot needs its official Minecraft data cache; ensure you accept the Minecraft EULA before running the fixture.

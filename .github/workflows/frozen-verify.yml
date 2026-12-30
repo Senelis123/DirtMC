@@ -4,7 +4,7 @@ on:
   push:
     branches: [dirtmc-frozen-compare]
     paths:
-      - '.github/workflows/deepslate-verify.yml'
+      - '.github/workflows/frozen-verify.yml'
       - 'prepare_frozen_runtime.py'
       - 'make_world_fixture.py'
       - 'benchmark_sustained.py'
