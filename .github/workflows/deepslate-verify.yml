@@ -1,0 +1,22 @@
+name: DirtMC verification
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --locked --workspace
+      - run: cargo test --locked --workspace
