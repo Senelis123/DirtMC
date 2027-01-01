@@ -505,7 +505,8 @@ impl Noise for SmearedPerlinNoise {
                         );
                         last_floor_y = floor_y;
                     }
-                    buffer[index] += amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
+                    buffer[index] +=
+                        amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
                     index += 1;
                 }
             }

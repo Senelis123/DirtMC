@@ -794,8 +794,9 @@ mod tests {
 
         // Setting 4 back by hand keeps it: the migration only runs for files below the current
         // version, so a deliberate choice is not undone on the next start.
-        let pinned =
-            format!("config_version = {CONFIG_VERSION}\n[networking.java.compression]\nlevel = 4\n");
+        let pinned = format!(
+            "config_version = {CONFIG_VERSION}\n[networking.java.compression]\nlevel = 4\n"
+        );
         fs::write(&path, &pinned).unwrap();
         let reloaded = PumpkinConfig::load(dir.path());
         assert_eq!(reloaded.advanced.networking.java.compression.info.level, 4);

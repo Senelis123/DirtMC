@@ -152,7 +152,6 @@ fn is_excluded_projectile_target(other: &dyn EntityBase) -> bool {
         && !is_pickable_projectile_type(other.get_entity().entity_type)
 }
 
-
 impl ThrownItemEntity {
     /// Moves the projectile one tick and handles what it hits.
     pub fn process_tick(&self, caller: &dyn EntityBase, server: &Server) {

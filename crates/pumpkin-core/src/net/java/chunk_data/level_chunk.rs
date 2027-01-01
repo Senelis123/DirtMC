@@ -131,9 +131,10 @@ impl CChunkData<'_> {
         }
         let mut buf = Vec::new();
         {
-            let block_sections = sections.block_sections.read().map_err(|_| {
-                WritingError::Message("block_sections read lock poisoned".into())
-            })?;
+            let block_sections = sections
+                .block_sections
+                .read()
+                .map_err(|_| WritingError::Message("block_sections read lock poisoned".into()))?;
             for (section_index, block_palette) in block_sections.iter().enumerate() {
                 buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
                 buf.write_i16_be(block_palette.liquid_block_count() as i16)?;

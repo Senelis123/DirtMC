@@ -65,7 +65,13 @@ mod tests {
     #[test]
     fn default_prefers_speed_over_size() {
         let info = CompressionInfo::default();
-        assert_eq!(info.level, 1, "the shipped default must stay the measured fast level");
-        assert_eq!(info.threshold, 256, "the vanilla compression threshold must not change");
+        assert_eq!(
+            info.level, 1,
+            "the shipped default must stay the measured fast level"
+        );
+        assert_eq!(
+            info.threshold, 256,
+            "the vanilla compression threshold must not change"
+        );
     }
 }

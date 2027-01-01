@@ -134,7 +134,17 @@ mod tests {
     #[test]
     fn the_default_hidden_set_covers_the_overworld_ores() {
         let config = AntiXrayConfig::default();
-        assert!(config.hidden_blocks.iter().any(|b| b == "minecraft:diamond_ore"));
-        assert!(config.replacement_blocks.iter().any(|b| b == "minecraft:stone"));
+        assert!(
+            config
+                .hidden_blocks
+                .iter()
+                .any(|b| b == "minecraft:diamond_ore")
+        );
+        assert!(
+            config
+                .replacement_blocks
+                .iter()
+                .any(|b| b == "minecraft:stone")
+        );
     }
 }

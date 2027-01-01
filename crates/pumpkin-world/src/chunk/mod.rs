@@ -256,8 +256,13 @@ pub struct ChunkSections {
     /// revision rather than trusted on its own.
     pub biome_revision: std::sync::atomic::AtomicU64,
     /// Cached network biome palettes: (loaded-neighbour mask, biome revision, palettes).
-    pub network_biomes:
-        RwLock<Option<(u8, u64, std::sync::Arc<[crate::chunk::palette::SectionBiomePalette]>)>>,
+    pub network_biomes: RwLock<
+        Option<(
+            u8,
+            u64,
+            std::sync::Arc<[crate::chunk::palette::SectionBiomePalette]>,
+        )>,
+    >,
     pub min_y: i32,
     /// Bumped whenever a block or biome section changes. The network payload of a chunk is
     /// derived from these sections, and it is built once per revision instead of once per
@@ -691,8 +696,7 @@ impl ChunkSections {
     pub fn bump_revision(&self) {
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.block_revision
-            .fetch_add(1, Ordering::Release);
+        self.block_revision.fetch_add(1, Ordering::Release);
     }
 
     #[must_use]
